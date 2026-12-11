@@ -3,6 +3,7 @@ package yandex
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/base64"
@@ -15,6 +16,8 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -60,10 +63,10 @@ const (
 	// (the server needs nothing else, and sending a packet's value back made
 	// a receiver upload as much as it downloaded), its own objects that the
 	// peer has not dropped within boardsOwnTTL are dropped by itself, and
-	// what a snapshot shows of earlier packets is swept on join.
-	boardsDropTick  = 150 * time.Millisecond
+	// what a snapshot shows of earlier packets is swept on join (the tick
+	// is boardsDropTick).
 	boardsDropBatch = 300 // hashes per drop-objects: ~13 KB; the server refuses a message above ~45 KB (PAYLOAD_TOO_LARGE)
-	boardsDropBurst = 2   // drop-objects events per tick: a sweep of 60 000 objects takes ~15 s
+	boardsDropBurst = 2   // drop-objects events per tick: a sweep of 60 000 objects takes ~50 s
 	boardsOwnMax    = 100000
 
 	// boardsBatchBytes is the batch the layer above should fill one event
@@ -76,15 +79,114 @@ const (
 	boardsQueueEvents = 64
 )
 
-// The board answers RATE_LIMITED - and drops the event - once a participant
-// keeps much above ~100 events a second (live 2026-11-17: 160/s held for
-// 5 s, then refusals from ~1 500 events on; ~98/s got through on average).
-// A socket's modify-objects and drop-objects are paced below that, with
-// room for a burst (vars for tests).
+// The board answers RATE_LIMITED - and drops the event - once events keep
+// much above ~100 a second (live 2026-11-17, one participant sending: 160/s
+// held for 5 s, then refusals from ~1 500 events on; ~98/s got through on
+// average). Whether that is a participant's budget or the whole board's is
+// not known. Both ends of a tunnel paced at 60/s with a burst of 200 still
+// drew three RATE_LIMITED in December 2026 (YouTube through the tunnel), and
+// the account owning that board was banned ~50 min later, every board of it
+// deleted. So a socket's modify-objects and drop-objects together keep to a
+// quarter of the limit: the two ends stay at half of it even if the budget
+// is the board's. A tunnel's speed is not set by this pace (reordering
+// keeps TCP inside near 80 KB/s, while 25 events of up to 16 KB are
+// 400 KB/s): Send waits for the budget, so a busy carrier packs more into
+// each event. OPENFLUX_BOARDS_RATE (2-100) and OPENFLUX_BOARDS_BURST (4-400)
+// override the defaults; vars for tests.
 var (
-	boardsEventRate  = 60.0
-	boardsEventBurst = 200.0
+	boardsEventRate  = boardsEnvFloat("OPENFLUX_BOARDS_RATE", 25, 2, 100)
+	boardsEventBurst = boardsEnvFloat("OPENFLUX_BOARDS_BURST", 40, 4, 400)
 )
+
+// boardsDropTick is how often a socket drops what it received. A drop is an
+// event of the same budget as a packet, so received objects wait for a tick
+// of their own: at 150 ms the drops of a busy carrier took 6-7 events a
+// second of it, now 2 (a var for tests).
+var boardsDropTick = 500 * time.Millisecond
+
+// boardsEnvFloat reads a knob from the environment: def when unset, not a
+// number or outside [lo, hi].
+func boardsEnvFloat(name string, def, lo, hi float64) float64 {
+	v := os.Getenv(name)
+	if v == "" {
+		return def
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || f < lo || f > hi {
+		boardsEnvIgnored = append(boardsEnvIgnored, fmt.Sprintf("%s=%q (takes %g-%g)", name, v, lo, hi))
+		return def
+	}
+	return f
+}
+
+// boardsEnvIgnored lists the knobs set to a value the carrier does not take;
+// the first carrier made says so.
+var (
+	boardsEnvIgnored    []string
+	boardsEnvIgnoredLog sync.Once
+)
+
+// When the board does refuse an event as too frequent (RATE_LIMITED), the
+// carrier brakes hard and lets go slowly (transport.RateBrake): nothing for
+// boardsBrakeHold, then boardsBrakeKeep of the rate that drew the refusal;
+// once boardsBrakeCalm has passed without another one it grows back by an
+// event a second every boardsBrakeRaiseEvery, and at the pace it stops
+// braking. From the pace that is about a minute after the last refusal: if
+// a refusal is what marks the account, there should be as few as possible
+// (vars for tests).
+var (
+	boardsBrakeHold       = 2 * time.Second
+	boardsBrakeKeep       = 0.5
+	boardsBrakeCalm       = 30 * time.Second
+	boardsBrakeRaiseEvery = 2 * time.Second
+	boardsBrakeMinRate    = 2.0
+)
+
+// boardsGoneBackoff is how long a carrier whose board was deleted waits
+// before it looks again, by how many looks in a row found it gone; the last
+// step repeats. A look is a guest sign-in, two requests. Before, a deleted
+// board drew a socket every few seconds for as long as the carrier ran (a
+// var for tests).
+var boardsGoneBackoff = []time.Duration{time.Minute, 2 * time.Minute, 5 * time.Minute, 10 * time.Minute, 15 * time.Minute}
+
+// goneBackoff is the wait after the streak-th look in a row that found the
+// board gone, with up to a fifth more at random so carriers spread out.
+func goneBackoff(streak int) time.Duration {
+	i := min(max(streak, 1), len(boardsGoneBackoff)) - 1
+	d := boardsGoneBackoff[i]
+	return d + time.Duration(mrand.Int63n(int64(d/5)+1))
+}
+
+// boardsGoneError says the board no longer exists: the socket answered 213
+// ("Presentation deleted") or 250, or the guest sign-in answered 250 ("no
+// such board"). Yandex deletes the boards of an account it bans; the
+// channel needs a new board, which only the panel can make.
+type boardsGoneError struct {
+	why  string
+	wait time.Duration // when not zero: the carrier did not look, the next look is this far off
+}
+
+func (e *boardsGoneError) Error() string {
+	if e.wait > 0 {
+		return fmt.Sprintf("the board is gone (%s); not looking again for %v", e.why, e.wait.Round(time.Second))
+	}
+	return "the board is gone (" + e.why + ")"
+}
+
+func isBoardsGone(err error) bool {
+	var g *boardsGoneError
+	return errors.As(err, &g)
+}
+
+// boardsGoneCode: the board's error codes that mean it was deleted.
+func boardsGoneCode(code int) bool { return code == 213 || code == 250 }
+
+// errBoardsSocketNotFound: the board's socket server answered the WebSocket
+// handshake 404. Live (2026-12-11), after a 213 "Presentation deleted" the
+// guest sign-in still handed out tokens while the socket said 404: to a
+// fresh sign-in that means the board is gone; to an old one, maybe only that
+// its token or socket server is stale.
+var errBoardsSocketNotFound = errors.New("the board's socket does not know it")
 
 // boardsPace is a socket's event budget: a token bucket.
 type boardsPace struct {
@@ -118,6 +220,21 @@ func (p *boardsPace) take(now time.Time, reserve float64) time.Duration {
 	return time.Duration((1 + reserve - p.tokens) / p.rate * float64(time.Second))
 }
 
+// ready says how long until take with this reserve would spend an event (0:
+// now), spending nothing.
+func (p *boardsPace) ready(now time.Time, reserve float64) time.Duration {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tokens := p.tokens
+	if !p.last.IsZero() {
+		tokens = min(p.burst, tokens+now.Sub(p.last).Seconds()*p.rate)
+	}
+	if tokens >= 1+reserve {
+		return 0
+	}
+	return time.Duration((1 + reserve - tokens) / p.rate * float64(time.Second))
+}
+
 // boardsOwnTTL is how long an object of ours may wait for the peer to drop
 // it before we drop it ourselves (a var for tests).
 var boardsOwnTTL = 10 * time.Second
@@ -130,6 +247,10 @@ var boardsReauthAfter = 4
 // boardsTLS is the TLS configuration of the board socket; nil is the
 // default. Tests point it at their server.
 var boardsTLS *tls.Config
+
+// boardsAPITransport carries the guest sign-in's requests; nil is the
+// carrier's own network. Tests point it at their server.
+var boardsAPITransport http.RoundTripper
 
 // ---- внутренние типы ----
 
@@ -163,9 +284,12 @@ type boardsSession struct {
 	joined atomic.Bool
 
 	// closed is closed when this socket is done: its writer and dropper stop
-	// and Send stops queueing for it.
+	// and Send stops queueing for it. ctx ends with it, for the waits on the
+	// carrier's brake.
 	closed    chan struct{}
 	closeOnce sync.Once
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	// Objects to drop from the board, in order, without repeats.
 	dropMu  sync.Mutex
@@ -174,20 +298,32 @@ type boardsSession struct {
 
 	// pace is this socket's budget of modify-objects and drop-objects.
 	pace *boardsPace
+
+	// gone is set when the board answered on this socket that it no longer
+	// exists (213, 250): why, for the log.
+	gone atomic.Pointer[string]
 }
 
 func newBoardsSession(info boardsInfo, conn *websocket.Conn, queue int, pace *boardsPace) *boardsSession {
+	ctx, cancel := context.WithCancel(context.Background())
 	return &boardsSession{
 		Info:    info,
 		Conn:    conn,
 		Queue:   make(chan []byte, queue),
 		closed:  make(chan struct{}),
+		ctx:     ctx,
+		cancel:  cancel,
 		dropSet: map[string]struct{}{},
 		pace:    pace,
 	}
 }
 
-func (s *boardsSession) close() { s.closeOnce.Do(func() { close(s.closed) }) }
+func (s *boardsSession) close() {
+	s.closeOnce.Do(func() {
+		close(s.closed)
+		s.cancel()
+	})
+}
 
 func (s *boardsSession) isClosed() bool {
 	select {
@@ -297,6 +433,28 @@ type BoardsTransport struct {
 	reauthAfter           int
 	wsTLS                 *tls.Config
 	eventRate, eventBurst float64
+	dropTick              time.Duration
+
+	// brake slows every event of the carrier down after the board refuses
+	// one as too frequent (RATE_LIMITED, see rateLimited). It outlives a
+	// socket: a reconnect does not let go of it. braked: a cut has not been
+	// let go of yet (for the log line when it is). refusedRate counts the
+	// RATE_LIMITED answers.
+	brake       *transport.RateBrake
+	braked      atomic.Bool
+	refusedRate atomic.Int64
+
+	// auth signs in to the board as a guest (authorize; tests replace it).
+	auth func(hash, name string) (boardsInfo, error)
+
+	// The board found deleted: after goneStreak looks in a row that found
+	// it gone, nothing touches it before goneUntil, and then a sign-in looks
+	// before a socket does (goneLook). A socket that joins ends the streak.
+	goneMu     sync.Mutex
+	goneStreak int
+	goneUntil  time.Time
+	goneLook   bool
+	goneWhy    string
 }
 
 // PreferredBatchBytes implements transport.BatchSizeHinter: the board limits
@@ -345,7 +503,7 @@ func (t *BoardsTransport) expiredOwn(cutoff time.Time) []string {
 
 func NewBoardsTransport(rawURL string, config transport.TransportConfig) *BoardsTransport {
 	jar, _ := cookiejar.New(nil)
-	return &BoardsTransport{
+	t := &BoardsTransport{
 		BaseTransport: transport.NewBaseTransport(config),
 		url:           rawURL,
 		done:          make(chan struct{}),
@@ -355,7 +513,119 @@ func NewBoardsTransport(rawURL string, config transport.TransportConfig) *Boards
 		wsTLS:         boardsTLS,
 		eventRate:     boardsEventRate,
 		eventBurst:    boardsEventBurst,
+		dropTick:      boardsDropTick,
+		brake: &transport.RateBrake{Tuning: transport.BrakeTuning{
+			Hold:       boardsBrakeHold,
+			Keep:       boardsBrakeKeep,
+			Calm:       boardsBrakeCalm,
+			RaiseEvery: boardsBrakeRaiseEvery,
+			MinRate:    boardsBrakeMinRate,
+			OffRate:    boardsEventRate, // grown back to the pace, the brake has nothing left to do
+		}},
 	}
+	t.auth = t.authorize
+	boardsEnvIgnoredLog.Do(func() {
+		for _, knob := range boardsEnvIgnored {
+			utils.Infof("[BOARDS] ignoring %s: keeping %.0f events a second, burst %.0f", knob, boardsEventRate, boardsEventBurst)
+		}
+	})
+	return t
+}
+
+// SendBlocked implements transport.SendBlocker: while the brake holds every
+// event back after a RATE_LIMITED, the session sends through another
+// carrier the peer is heard on, if there is one.
+func (t *BoardsTransport) SendBlocked() bool { return t.brake.Holding(time.Now()) }
+
+// rateLimited takes a RATE_LIMITED answer: the board dropped an event of ours
+// for coming too often. The first of a burst cuts the carrier's rate (the
+// brake ignores the rest while it holds), and each cut is a log line: the
+// refusals may be what gets the board's account banned.
+func (t *BoardsTransport) rateLimited(now time.Time) {
+	n := t.refusedRate.Add(1)
+	rate, cut := t.brake.Hit(now)
+	if !cut {
+		utils.Debugf("[BOARDS] RATE_LIMITED during the hold (%d in all)", n)
+		return
+	}
+	t.braked.Store(true)
+	back := boardsBrakeCalm + time.Duration(max(0, t.eventRate-rate)*float64(boardsBrakeRaiseEvery))
+	utils.Infof("[BOARDS] the board refused an event as too frequent (RATE_LIMITED, %d so far): nothing for %v, then at most %.1f events a second; the full %.0f a second ~%v after the last refusal",
+		n, boardsBrakeHold, rate, t.eventRate, back.Round(time.Second))
+}
+
+// brakeReleased writes the log line for a brake that has let go: the carrier
+// is back at its pace.
+func (t *BoardsTransport) brakeReleased() {
+	if t.braked.Load() && t.brake.Rate() == 0 && t.braked.CompareAndSwap(true, false) {
+		utils.Infof("[BOARDS] the brake let go: %.0f events a second again", t.eventRate)
+	}
+}
+
+// markGone takes a look that found the board deleted: the next is
+// goneBackoff away, longer for every look in a row that finds it gone.
+func (t *BoardsTransport) markGone(why string) {
+	t.goneMu.Lock()
+	t.goneStreak++
+	wait := goneBackoff(t.goneStreak)
+	t.goneUntil = time.Now().Add(wait)
+	t.goneLook = true
+	t.goneWhy = why
+	streak := t.goneStreak
+	t.goneMu.Unlock()
+	utils.Infof("[BOARDS] the board is gone (%s, %d look(s) in a row): it needs a new one from the panel; looking again in %v",
+		why, streak, wait.Round(time.Second))
+}
+
+// goneWait says whether the board was found gone and has to be looked at
+// (a sign-in) before a socket, and how long until that look is due.
+func (t *BoardsTransport) goneWait(now time.Time) (wait time.Duration, look bool) {
+	t.goneMu.Lock()
+	defer t.goneMu.Unlock()
+	if !t.goneLook {
+		return 0, false
+	}
+	return max(0, t.goneUntil.Sub(now)), true
+}
+
+// signIn signs in to the board as a guest, unless the board was found gone
+// and the next look is not due: that it says without asking anyone. What a
+// sign-in says moves the look: gone again, the next look further off; any
+// other failure, the same wait again; a token, the socket may try.
+func (t *BoardsTransport) signIn(hash, name string) (boardsInfo, error) {
+	if wait, look := t.goneWait(time.Now()); look && wait > 0 {
+		t.goneMu.Lock()
+		why := t.goneWhy
+		t.goneMu.Unlock()
+		return boardsInfo{}, &boardsGoneError{why: why, wait: wait}
+	}
+	info, err := t.auth(hash, name)
+	_, look := t.goneWait(time.Now())
+	var gone *boardsGoneError
+	switch {
+	case errors.As(err, &gone):
+		t.markGone(gone.why)
+	case err != nil && look:
+		t.goneMu.Lock()
+		wait := goneBackoff(t.goneStreak)
+		t.goneUntil = time.Now().Add(wait)
+		t.goneMu.Unlock()
+		utils.Debugf("[BOARDS] looking at the gone board: %v; again in %v", err, wait.Round(time.Second))
+	case err == nil && look:
+		t.goneMu.Lock()
+		t.goneLook = false
+		t.goneMu.Unlock()
+		utils.Infof("[BOARDS] the board lets a guest in again: trying its socket")
+	}
+	return info, err
+}
+
+// joinedBoard: a socket joined the board, so it exists; the next deletion
+// starts the backoff from its first step.
+func (t *BoardsTransport) joinedBoard() {
+	t.goneMu.Lock()
+	t.goneStreak, t.goneLook = 0, false
+	t.goneMu.Unlock()
 }
 
 // SetErrorNotifier installs a callback for out-of-band errors. Called once
@@ -377,12 +647,13 @@ func (t *BoardsTransport) Start() error {
 	}
 
 	name := randomGuestName()
-	info, err := t.authorize(hash, name)
+	info, err := t.signIn(hash, name)
 	if err != nil {
 		return fmt.Errorf("boards auth: %w", err)
 	}
 	utils.Debugf("[BOARDS] auth OK: hash=%s name=%q userHash=%s dashboard=%q wsHost=%s",
 		info.hash, info.name, info.userHash, info.dashboard, info.wsHost)
+	utils.Debugf("[BOARDS] pace: %.0f events a second, burst %.0f", t.eventRate, t.eventBurst)
 
 	t.closeOnce = sync.Once{}
 	t.done = make(chan struct{})
@@ -412,10 +683,12 @@ func (t *BoardsTransport) Send(data []byte) error {
 		return errBoardsNotConnected
 	}
 	// The board's event budget is waited for here, where the layer above
-	// feels it: while one event waits, what arrives meanwhile goes into the
-	// next one. A TCP flow trickles in a packet at a time, and with the wait
+	// feels it. A TCP flow trickles in a packet at a time, and with the wait
 	// further down (or none) every packet took an event of its own - 60
-	// events of 1.4 KB are 84 KB/s, measured through a live tunnel.
+	// events of 1.4 KB are 84 KB/s, measured through a live tunnel. The
+	// batching layer waits for the slot first (WaitSendSlot), so what comes
+	// meanwhile rides in this event and this wait is then at most a short
+	// one; it stays for every other sender, and for the drops' reserve.
 	if !t.awaitPace(s) {
 		return errBoardsNotConnected
 	}
@@ -478,9 +751,13 @@ func (t *BoardsTransport) getAllowCaptcha(client *http.Client, u, hash string) e
 
 func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 	jar := t.jar()
+	var rt http.RoundTripper = carrierTransport(t.network())
+	if boardsAPITransport != nil {
+		rt = boardsAPITransport
+	}
 	client := &http.Client{
 		Jar:       jar,
-		Transport: carrierTransport(t.network()),
+		Transport: rt,
 		Timeout:   15 * time.Second,
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -508,8 +785,9 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 		}
 	}
 
-	if err := t.postAPI(client, hash, "request-guest-token",
-		map[string]string{"name": name, "hash": hash}); err != nil {
+	tokenBody, err := t.postAPIBody(client, hash, "request-guest-token",
+		map[string]string{"name": name, "hash": hash})
+	if err != nil {
 		return boardsInfo{}, fmt.Errorf("request-guest-token: %w", err)
 	}
 
@@ -521,6 +799,10 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 		}
 	}
 	if jwt == "" {
+		// A deleted board answers HTTP 200 {"error":{"code":250}} here.
+		if e := parseBoardsError(tokenBody); e != nil && boardsGoneCode(e.code) {
+			return boardsInfo{}, &boardsGoneError{why: fmt.Sprintf("request-guest-token: %s", shortStr(string(tokenBody), 200))}
+		}
 		return boardsInfo{}, fmt.Errorf("token_%s not found", hash)
 	}
 	payload := jwtPayload(jwt)
@@ -571,19 +853,63 @@ func apiRequest(hash, action string, content interface{}) *http.Request {
 	return req
 }
 
-func (t *BoardsTransport) postAPI(client *http.Client, hash, action string, content interface{}) error {
+// postAPIBody makes an API call and returns what an HTTP 200 answer said (up
+// to 64 KB): the API reports some failures in the body of a 200.
+func (t *BoardsTransport) postAPIBody(client *http.Client, hash, action string, content interface{}) ([]byte, error) {
 	resp, err := client.Do(apiRequest(hash, action, content))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		n := len(body)
-		if n > 200 {
-			n = 200
+		return nil, fmt.Errorf("status %d: %s", resp.StatusCode, shortStr(string(body), 200))
+	}
+	return body, nil
+}
+
+// boardsError is an error the board reports: in an event's answer
+// (43<ack>[{"error":{"code":200,"securityCode":"RATE_LIMITED"}}], or
+// [{"error":{"code":213,"description":"Presentation deleted: ..."}}]) or in
+// the body of an API answer ({"error":{"code":250}}).
+type boardsError struct {
+	code         int
+	securityCode string
+	description  string
+}
+
+// parseBoardsError finds the first error in an API body or an event's answer
+// (from its "[" on); nil when there is none. The code is taken as a number
+// or as a string of one.
+func parseBoardsError(raw []byte) *boardsError {
+	type wire struct {
+		Error *struct {
+			Code         json.RawMessage `json:"code"`
+			SecurityCode string          `json:"securityCode"`
+			Description  string          `json:"description"`
+		} `json:"error"`
+	}
+	var list []wire
+	raw = bytes.TrimSpace(raw)
+	if i := bytes.IndexAny(raw, "[{"); i < 0 {
+		return nil
+	} else if raw[i] == '[' {
+		if json.Unmarshal(raw[i:], &list) != nil {
+			return nil
 		}
-		return fmt.Errorf("status %d: %s", resp.StatusCode, string(body[:n]))
+	} else {
+		var one wire
+		if json.Unmarshal(raw[i:], &one) != nil {
+			return nil
+		}
+		list = append(list, one)
+	}
+	for _, w := range list {
+		if w.Error == nil {
+			continue
+		}
+		code, _ := strconv.Atoi(strings.Trim(string(w.Error.Code), `"`))
+		return &boardsError{code: code, securityCode: w.Error.SecurityCode, description: w.Error.Description}
 	}
 	return nil
 }
@@ -679,23 +1005,54 @@ func randomHex(n int) string {
 
 func (t *BoardsTransport) connectLoop(info boardsInfo) {
 	attempt := 0
-	short := 0 // connections in a row that did not hold
+	short := 0    // connections in a row that did not hold
+	fresh := true // info is from a sign-in no socket has tried yet (Start's, or one below)
 	for {
 		select {
 		case <-t.done:
 			return
 		default:
 		}
+		if wait, look := t.goneWait(time.Now()); look {
+			// The board was found deleted: nothing touches it until the next
+			// look is due, and then a sign-in looks before a socket does.
+			if !t.sleep(wait) {
+				return
+			}
+			signed, err := t.signIn(info.hash, randomGuestName())
+			if err != nil {
+				continue // signIn set the next look
+			}
+			info, fresh = signed, true
+			attempt, short = 0, 0
+		}
 		began := time.Now()
 		err := t.connectAndServe(info)
 		lasted := time.Since(began)
+		t.SetConnected(false)
+		var gone *boardsGoneError
+		if errors.As(err, &gone) {
+			t.markGone(gone.why)
+			continue
+		}
+		reauthWhy := fmt.Sprintf("after %d short connections", t.reauthAfter)
+		if errors.Is(err, errBoardsSocketNotFound) {
+			if fresh {
+				t.markGone("its socket answers 404 to a fresh sign-in")
+				continue
+			}
+			// The token or the socket server may only be stale: sign in again
+			// now, and the socket's answer to that settles it.
+			reauthWhy = "since its socket did not know the board"
+			short = t.reauthAfter
+		}
+		fresh = false
 		if err != nil {
 			utils.Debugf("[BOARDS] ws error after %v: %v", lasted.Round(time.Second), err)
 			if utils.Throttled("boards.drop", time.Minute) {
 				utils.Infof("[BOARDS] connection to the board dropped after %v: %v; reconnecting", lasted.Round(time.Second), err)
 			}
 		}
-		t.SetConnected(false)
 		if lasted > time.Minute {
 			// A session that held is not part of a failure streak.
 			attempt, short = 0, 0
@@ -703,22 +1060,43 @@ func (t *BoardsTransport) connectLoop(info boardsInfo) {
 			// The guest token or the socket server the sign-in named may be
 			// what fails: sign in again rather than retry them forever.
 			short = 0
-			if fresh, err := t.authorize(info.hash, randomGuestName()); err != nil {
+			if signed, err := t.signIn(info.hash, randomGuestName()); err != nil {
+				if isBoardsGone(err) {
+					continue // the top of the loop waits for the next look
+				}
 				utils.Debugf("[BOARDS] signing in to the board again: %v", err)
 			} else {
-				utils.Infof("[BOARDS] signed in to the board again (socket %s) after %d short connections", fresh.wsHost, t.reauthAfter)
-				info = fresh
+				utils.Infof("[BOARDS] signed in to the board again (socket %s) %s", signed.wsHost, reauthWhy)
+				info, fresh = signed, true
 			}
 		}
-		select {
-		case <-t.done:
+		if !t.sleep(reconnectBackoffBoards(attempt)) {
 			return
-		case <-time.After(reconnectBackoffBoards(attempt)):
 		}
 		attempt++
 		if attempt > 10 {
 			attempt = 10
 		}
+	}
+}
+
+// sleep waits d, or less when the carrier stops first (then false).
+func (t *BoardsTransport) sleep(d time.Duration) bool {
+	if d <= 0 {
+		select {
+		case <-t.done:
+			return false
+		default:
+			return true
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-t.done:
+		return false
+	case <-timer.C:
+		return true
 	}
 }
 
@@ -767,6 +1145,9 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 		if resp != nil {
 			status = resp.StatusCode
 		}
+		if status == http.StatusNotFound {
+			return fmt.Errorf("dial %s (http %d): %w: %w", wsURL, status, errBoardsSocketNotFound, err)
+		}
 		return fmt.Errorf("dial %s (http %d): %w", wsURL, status, err)
 	}
 	utils.Debugf("[BOARDS] WS connected: %s", info.wsHost)
@@ -785,10 +1166,14 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 	if err := t.handshake(sess); err != nil {
 		conn.Close()
 		t.session.CompareAndSwap(sess, nil)
+		if why := sess.gone.Load(); why != nil {
+			return &boardsGoneError{why: *why}
+		}
 		return fmt.Errorf("handshake: %w", err)
 	}
 
 	t.SetConnected(true)
+	t.joinedBoard()
 	utils.SafeGo("boards.writer", func() { t.writerLoop(sess) })
 	utils.SafeGo("boards.dropper", func() { t.dropLoop(sess) })
 
@@ -808,6 +1193,9 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 
 		msg, snap, err := readFrame(conn, boardsReadDeadline, boardsReadDeadline)
 		if err != nil {
+			if why := sess.gone.Load(); why != nil {
+				return &boardsGoneError{why: *why}
+			}
 			return fmt.Errorf("read: %w", err)
 		}
 		if snap != nil {
@@ -845,6 +1233,12 @@ func (t *BoardsTransport) handshake(sess *boardsSession) error {
 		}
 		if bytes.Contains(m, []byte(`"subscribed"`)) {
 			break
+		}
+		if bytes.HasPrefix(m, []byte("43")) {
+			t.handleAck(sess, m) // a refusal: a deleted board, say
+			if why := sess.gone.Load(); why != nil {
+				return fmt.Errorf("subscribe: %s", *why)
+			}
 		}
 	}
 
@@ -1172,13 +1566,48 @@ func (t *BoardsTransport) sendNotifyPosition(sess *boardsSession, pkt []byte) er
 	return nil
 }
 
+// WaitSendSlot implements transport.SendPacer: it returns once the socket's
+// budget, with the drops' reserve, and the brake would let an event go at
+// once, so the batching layer builds its batch then and not before the wait.
+// With no socket up it returns at once: Send then fails as it would, and the
+// batching layer retries the batch.
+func (t *BoardsTransport) WaitSendSlot(stop <-chan struct{}) bool {
+	waited := false
+	for {
+		sess := t.session.Load()
+		if sess == nil || sess.isClosed() {
+			return waited
+		}
+		now := time.Now()
+		wait := max(sess.pace.ready(now, boardsPaceReserve), t.brake.Delay(now))
+		if wait <= 0 {
+			return waited
+		}
+		waited = true
+		timer := time.NewTimer(wait)
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			return waited
+		case <-sess.closed:
+			timer.Stop()
+			return waited
+		case <-t.done:
+			timer.Stop()
+			return waited
+		}
+	}
+}
+
 // awaitPace waits until the socket's budget allows a packet, leaving the
-// drops their reserve; false if the socket or the carrier closed meanwhile.
+// drops their reserve, and then for the brake, which after a RATE_LIMITED has
+// the last word; false if the socket or the carrier closed meanwhile.
 func (t *BoardsTransport) awaitPace(sess *boardsSession) bool {
 	for {
 		wait := sess.pace.take(time.Now(), boardsPaceReserve)
 		if wait == 0 {
-			return true
+			break
 		}
 		timer := time.NewTimer(wait)
 		select {
@@ -1191,6 +1620,7 @@ func (t *BoardsTransport) awaitPace(sess *boardsSession) bool {
 			return false
 		}
 	}
+	return t.brake.Wait(sess.ctx) && !sess.isClosed()
 }
 
 // dropLoop clears the board for this socket: the objects queued to drop
@@ -1198,7 +1628,7 @@ func (t *BoardsTransport) awaitPace(sess *boardsSession) bool {
 // peer has left lying past boardsOwnTTL, in drop-objects events of up to
 // boardsDropBatch hashes, boardsDropBurst of them per tick.
 func (t *BoardsTransport) dropLoop(sess *boardsSession) {
-	tick := time.NewTicker(boardsDropTick)
+	tick := time.NewTicker(t.dropTick)
 	defer tick.Stop()
 	lastOwn := time.Now()
 	for {
@@ -1215,10 +1645,15 @@ func (t *BoardsTransport) dropLoop(sess *boardsSession) {
 				utils.Debugf("[BOARDS] dropping %d own objects nobody dropped in %v", len(left), t.ownTTL)
 				sess.queueDrop(left...)
 			}
+			t.brakeReleased()
 		}
 		for i := 0; i < boardsDropBurst && sess.pendingDrops() > 0; i++ {
 			if sess.pace.take(time.Now(), 0) > 0 {
 				break // the budget is spent; the next tick
+			}
+			// A drop is an event like any other: the brake holds it too.
+			if !t.brake.Wait(sess.ctx) {
+				return
 			}
 			hashes := sess.takeDrops(boardsDropBatch)
 			if err := sess.writeEventObj("dashboard", buildDropObjects(hashes, *sess.participant.Load())); err != nil {
@@ -1341,7 +1776,7 @@ func (t *BoardsTransport) handleMessage(sess *boardsSession, raw []byte) {
 		return
 	}
 	if bytes.HasPrefix(raw, []byte("43")) {
-		t.handleAck(raw)
+		t.handleAck(sess, raw)
 		return
 	}
 	if bytes.HasPrefix(raw, []byte("41")) || bytes.HasPrefix(raw, []byte("44")) {
@@ -1414,9 +1849,28 @@ func droppedHashes(raw json.RawMessage) []string {
 // handleAck reads the server's answer to one of our events. It is
 // [{"result":true}] or, say, [{"error":{"code":200,"securityCode":
 // "PAYLOAD_TOO_LARGE"}}] for a message over the server's limit - refusals
-// that used to vanish here, so the logs could not show them.
-func (t *BoardsTransport) handleAck(raw []byte) {
+// that used to vanish here, so the logs could not show them. RATE_LIMITED
+// brakes the carrier; 213 ("Presentation deleted") or 250 means the board
+// is no more: the socket is closed, and connectLoop waits minutes before it
+// looks again.
+func (t *BoardsTransport) handleAck(sess *boardsSession, raw []byte) {
 	if !bytes.Contains(raw, []byte(`"error"`)) {
+		return
+	}
+	e := parseBoardsError(raw)
+	if (e != nil && e.securityCode == "RATE_LIMITED") || bytes.Contains(raw, []byte(`"RATE_LIMITED"`)) {
+		t.rateLimited(time.Now())
+		return
+	}
+	if e != nil && boardsGoneCode(e.code) {
+		why := fmt.Sprintf("code %d", e.code)
+		if e.description != "" {
+			why += ": " + shortStr(e.description, 120)
+		}
+		if sess.gone.CompareAndSwap(nil, &why) {
+			utils.Infof("[BOARDS] the board refused a message: %s", shortStr(string(raw), 200))
+			_ = sess.Conn.Close()
+		}
 		return
 	}
 	if utils.Throttled("boards.refused", time.Minute) {

@@ -115,6 +115,15 @@ func (s *demuxSide) SendWithHeadroom(buf []byte) error {
 	}
 	return s.d.raw.Send(buf[RecordHeadroom:])
 }
+
+// WaitSendSlot passes the wait for a paced carrier's slot on (SendPacer).
+func (s *demuxSide) WaitSendSlot(stop <-chan struct{}) bool {
+	if p, ok := s.d.raw.(SendPacer); ok {
+		return p.WaitSendSlot(stop)
+	}
+	return false
+}
+
 func (s *demuxSide) IsConnected() bool     { return s.d.raw.IsConnected() }
 func (s *demuxSide) Stats() TransportStats { return s.d.raw.Stats() }
 

@@ -18,6 +18,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
 // fakeSocketBoard is the board's socket.io server as it answers live
@@ -41,7 +42,25 @@ type fakeSocketBoard struct {
 	limitRate, limitBurst float64
 	rateLimited           int
 
-	dropEntries []json.RawMessage // every entry of every drop-objects
+	// refuseUntil: every modify-objects and drop-objects before it is
+	// answered RATE_LIMITED and dropped, as by a limiter over its budget.
+	refuseUntil time.Time
+
+	// deleted: the board is gone, as after its account was banned: an event
+	// or a subscription is answered 213 "Presentation deleted", then "41".
+	deleted bool
+
+	// relay delays every broadcast (the board's own latency), keeping the
+	// order for each receiver.
+	relay time.Duration
+
+	// socket404: the socket server answers the handshake 404, as live once
+	// the board's presentation was deleted (its sign-in still lets guests in).
+	socket404 bool
+	dials     []time.Time // every handshake asked for, answered or not
+
+	events      map[string][]time.Time // when each modify/drop-objects came, by the sender's name
+	dropEntries []json.RawMessage      // every entry of every drop-objects
 	dropEvents  int
 	modifies    int
 }
@@ -53,6 +72,15 @@ type fakeSock struct {
 	hash string
 
 	limit *boardsPace // the server's budget for this socket
+
+	gone      chan struct{} // the socket is closed
+	relayOnce sync.Once
+	relayQ    chan fakeRelayed
+}
+
+type fakeRelayed struct {
+	at  time.Time
+	msg string
 }
 
 func (s *fakeSock) send(msg string) {
@@ -61,8 +89,52 @@ func (s *fakeSock) send(msg string) {
 	_ = s.ws.WriteMessage(websocket.TextMessage, []byte(msg))
 }
 
+// sendAt sends msg at the time given, after what was queued before it.
+func (s *fakeSock) sendAt(at time.Time, msg string) {
+	s.relayOnce.Do(func() {
+		s.relayQ = make(chan fakeRelayed, 1<<14)
+		go func() {
+			for {
+				select {
+				case r := <-s.relayQ:
+					if d := time.Until(r.at); d > 0 {
+						time.Sleep(d)
+					}
+					s.send(r.msg)
+				case <-s.gone:
+					return
+				}
+			}
+		}()
+	})
+	select {
+	case s.relayQ <- fakeRelayed{at, msg}:
+	case <-s.gone:
+	}
+}
+
 func newFakeSocketBoard() *fakeSocketBoard {
-	return &fakeSocketBoard{objects: map[string]json.RawMessage{}, socks: map[*fakeSock]bool{}, snapshot: "later"}
+	return &fakeSocketBoard{objects: map[string]json.RawMessage{}, socks: map[*fakeSock]bool{}, snapshot: "later",
+		events: map[string][]time.Time{}}
+}
+
+// eventsOf is when each modify-objects and drop-objects of the carrier named
+// name reached the board.
+func (f *fakeSocketBoard) eventsOf(name string) []time.Time {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]time.Time(nil), f.events[name]...)
+}
+
+// countIn counts the times in [from, to).
+func countIn(ts []time.Time, from, to time.Time) int {
+	n := 0
+	for _, x := range ts {
+		if !x.Before(from) && x.Before(to) {
+			n++
+		}
+	}
+	return n
 }
 
 // put lays an object on the board as if someone had sent it.
@@ -96,6 +168,12 @@ func (f *fakeSocketBoard) peers() []*fakeSock {
 
 func (f *fakeSocketBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
+	f.dials = append(f.dials, time.Now())
+	if f.socket404 {
+		f.mu.Unlock()
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	if f.refuse {
 		f.mu.Unlock()
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -108,11 +186,12 @@ func (f *fakeSocketBoard) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		return
 	}
-	s := &fakeSock{ws: ws}
+	s := &fakeSock{ws: ws, gone: make(chan struct{})}
 	defer func() {
 		f.mu.Lock()
 		delete(f.socks, s)
 		f.mu.Unlock()
+		close(s.gone)
 		ws.Close()
 	}()
 	s.send(`0{"sid":"eio","upgrades":[],"pingInterval":25000,"pingTimeout":30000}`)
@@ -146,9 +225,24 @@ func (f *fakeSocketBoard) broadcast(action string, s *fakeSock, objects interfac
 		"action": action,
 		"data":   map[string]interface{}{"session": "", "participant": s.hash, "name": s.name, "objects": objects},
 	}})
+	f.mu.Lock()
+	relay := f.relay
+	f.mu.Unlock()
+	at := time.Now().Add(relay)
 	for _, p := range f.peers() {
-		p.send("42" + string(out))
+		if relay > 0 {
+			p.sendAt(at, "42"+string(out))
+		} else {
+			p.send("42" + string(out))
+		}
 	}
+}
+
+// gone answers an event of a deleted board, as live: the error, then the
+// server lets go of the socket.
+func (f *fakeSocketBoard) gone(s *fakeSock, ack string) {
+	s.send("43" + ack + `[{"error":{"code":213,"description":"Presentation deleted: presentation=` + testBoardHash + `"}}]`)
+	s.send("41")
 }
 
 func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
@@ -186,16 +280,25 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 		} `json:"options"`
 	}
 	_ = json.Unmarshal(env.Data, &data)
+	f.mu.Lock()
+	deleted := f.deleted
+	f.mu.Unlock()
 	if env.Action == "modify-objects" || env.Action == "drop-objects" {
+		now := time.Now()
 		f.mu.Lock()
+		f.events[s.name] = append(f.events[s.name], now)
 		if f.limitRate > 0 && s.limit == nil {
 			s.limit = newBoardsPace(f.limitRate, f.limitBurst)
 		}
-		over := s.limit != nil && s.limit.take(time.Now(), 0) > 0
+		over := now.Before(f.refuseUntil) || (s.limit != nil && s.limit.take(now, 0) > 0)
 		if over {
 			f.rateLimited++
 		}
 		f.mu.Unlock()
+		if deleted {
+			f.gone(s, ack)
+			return
+		}
 		if over {
 			s.send("43" + ack + `[{"error":{"code":200,"securityCode":"RATE_LIMITED"}}]`)
 			return
@@ -203,6 +306,10 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 	}
 	switch env.Action {
 	case "subscribe-slide-dashboard":
+		if deleted {
+			f.gone(s, ack)
+			return
+		}
 		f.mu.Lock()
 		s.name = data.Options.Participant.Name
 		s.hash = fmt.Sprintf("%032x", f.sockets)
@@ -281,15 +388,51 @@ func startFakeBoard(t *testing.T, f *fakeSocketBoard) string {
 // guest sign-in.
 func joinFakeBoard(t *testing.T, host, name string) *BoardsTransport {
 	t.Helper()
+	tr := fakeCarrier(t)
+	go tr.connectLoop(fakeGuest(host, name))
+	return tr
+}
+
+// fakeCarrier is a carrier for the fake board, not yet connected; its
+// sign-in, if anything calls it, is the real one unless the test sets auth.
+func fakeCarrier(t *testing.T) *BoardsTransport {
+	t.Helper()
 	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+testBoardHash, transport.DefaultConfig())
 	if err := tr.BaseTransport.Start(); err != nil {
 		t.Fatal(err)
 	}
-	info := boardsInfo{hash: testBoardHash, name: name, userHash: "user-" + name, jwt: "jwt",
-		wsHost: host, dashboard: "dash", currentSlide: "dash"}
-	go tr.connectLoop(info)
 	t.Cleanup(func() { _ = tr.Stop() })
 	return tr
+}
+
+// fakeGuest is what a guest sign-in to the fake board says.
+func fakeGuest(host, name string) boardsInfo {
+	return boardsInfo{hash: testBoardHash, name: name, userHash: "user-" + name, jwt: "jwt",
+		wsHost: host, dashboard: "dash", currentSlide: "dash"}
+}
+
+// logLines collects the log's status lines (utils.Infof) while the test runs.
+func logLines(t *testing.T) func(sub string) int {
+	t.Helper()
+	var mu sync.Mutex
+	var lines []string
+	utils.SetLogSink(func(m string) {
+		mu.Lock()
+		lines = append(lines, m)
+		mu.Unlock()
+	})
+	t.Cleanup(func() { utils.SetLogSink(nil) })
+	return func(sub string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		n := 0
+		for _, l := range lines {
+			if strings.Contains(l, sub) {
+				n++
+			}
+		}
+		return n
+	}
 }
 
 func waitFor(t *testing.T, within time.Duration, what string, cond func() bool) {
@@ -450,10 +593,11 @@ func TestBoardsDropsOwnObjectsNobodyTook(t *testing.T) {
 	}
 }
 
-// Objects the peer dropped are not dropped again by their sender.
+// Objects the peer dropped are not dropped again by their sender. (The TTL
+// is three drop ticks: the peer drops what it got at its next tick.)
 func TestBoardsForgetsOwnObjectsThePeerDropped(t *testing.T) {
 	prev := boardsOwnTTL
-	boardsOwnTTL = 300 * time.Millisecond
+	boardsOwnTTL = 3 * boardsDropTick
 	t.Cleanup(func() { boardsOwnTTL = prev })
 	f := newFakeSocketBoard()
 	host := startFakeBoard(t, f)
@@ -466,7 +610,7 @@ func TestBoardsForgetsOwnObjectsThePeerDropped(t *testing.T) {
 	}
 	waitFor(t, 3*time.Second, "delivered", func() bool { return len(got()) == 10 })
 	waitFor(t, 3*time.Second, "board empty", func() bool { return f.count() == 0 })
-	time.Sleep(1500 * time.Millisecond) // past the TTL and a janitor round
+	time.Sleep(boardsOwnTTL + 1200*time.Millisecond) // past the TTL and a janitor round
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.dropEntries) != 10 {
@@ -683,5 +827,454 @@ func TestReadFrameStreamsBigSnapshot(t *testing.T) {
 	defer c.Close()
 	if _, _, err := readFrame(c, time.Second, 300*time.Millisecond); err == nil {
 		t.Fatal("a snapshot that stalls past the idle limit was read")
+	}
+}
+
+// The default pace keeps a carrier - its packets and its drops together - at
+// a quarter of the board's ~100 events a second, with a burst of at most half
+// a second of that limit: the two ends of a tunnel stay at half of it even if
+// the limit is the whole board's (at 60/s each they drew RATE_LIMITED). Both
+// ends here send flat out, so each also has the other's objects to drop.
+func TestBoardsPaceStaysUnderTheNewLimit(t *testing.T) {
+	if 2*boardsEventRate > 60 || boardsEventBurst > 50 {
+		t.Fatalf("the default pace is %v events a second, burst %v: two ends must stay well under the board's ~100", boardsEventRate, boardsEventBurst)
+	}
+	f := newFakeSocketBoard()
+	host := startFakeBoard(t, f)
+	a := joinFakeBoard(t, host, "guest_aaaaaa")
+	b := joinFakeBoard(t, host, "guest_bbbbbb")
+	waitFor(t, 3*time.Second, "both up", func() bool { return a.IsConnected() && b.IsConnected() })
+	began := time.Now()
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for _, tr := range []*BoardsTransport{a, b} {
+		wg.Add(1)
+		go func(tr *BoardsTransport) {
+			defer wg.Done()
+			payload := bytes.Repeat([]byte{0x5A}, 1000)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				if tr.Send(payload) != nil {
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}(tr)
+	}
+	time.Sleep(3 * time.Second)
+	close(stop)
+	wg.Wait()
+	ended := time.Now()
+	for _, name := range []string{"guest_aaaaaa", "guest_bbbbbb"} {
+		ev := f.eventsOf(name)
+		total := countIn(ev, began, ended)
+		if limit := boardsEventBurst + boardsEventRate*ended.Sub(began).Seconds() + 2; float64(total) > limit {
+			t.Fatalf("%s: %d events in %v, the pace allows %.0f", name, total, ended.Sub(began).Round(time.Millisecond), limit)
+		}
+		// Past the burst, any second holds the rate - and the carrier used it.
+		// (A second may also spend what the bucket held as it began: the few
+		// events the packets leave the drops.)
+		late := countIn(ev, began.Add(2*time.Second), began.Add(3*time.Second))
+		if float64(late) > boardsEventRate+boardsPaceReserve+2 || float64(late) < 0.6*boardsEventRate {
+			t.Fatalf("%s: %d events in the third second, want about %v", name, late, boardsEventRate)
+		}
+		t.Logf("%s: %d events in %v (%d in the third second)", name, total, ended.Sub(began).Round(time.Millisecond), late)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.rateLimited != 0 {
+		t.Fatalf("%d events refused", f.rateLimited)
+	}
+}
+
+// A RATE_LIMITED answer brakes the carrier hard: nothing for the hold (the
+// session routes around it meanwhile), then half the rate, and back to the
+// pace only after a calm. Every cut is a log line, and so is the let-go.
+func TestBoardsBrakesOnRateLimited(t *testing.T) {
+	prevRate, prevBurst := boardsEventRate, boardsEventBurst
+	prevHold, prevCalm, prevRaise := boardsBrakeHold, boardsBrakeCalm, boardsBrakeRaiseEvery
+	boardsEventRate, boardsEventBurst = 40, 10
+	boardsBrakeHold, boardsBrakeCalm, boardsBrakeRaiseEvery = 400*time.Millisecond, time.Second, 40*time.Millisecond
+	t.Cleanup(func() {
+		boardsEventRate, boardsEventBurst = prevRate, prevBurst
+		boardsBrakeHold, boardsBrakeCalm, boardsBrakeRaiseEvery = prevHold, prevCalm, prevRaise
+	})
+	logged := logLines(t)
+	f := newFakeSocketBoard()
+	host := startFakeBoard(t, f)
+	a := joinFakeBoard(t, host, "guest_aaaaaa")
+	waitFor(t, 3*time.Second, "carrier up", a.IsConnected)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		payload := bytes.Repeat([]byte{0x5A}, 500)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if a.Send(payload) != nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+	t.Cleanup(func() { close(stop); <-done })
+
+	time.Sleep(700 * time.Millisecond) // past the burst: 40 events a second
+	if logged("RATE_LIMITED") != 0 || a.brake.Rate() != 0 {
+		t.Fatal("braking before any refusal")
+	}
+	hit := time.Now()
+	f.mu.Lock()
+	f.refuseUntil = hit.Add(100 * time.Millisecond) // the events of the next 100 ms are refused
+	f.mu.Unlock()
+	waitFor(t, time.Second, "the brake", func() bool { return a.brake.Rate() > 0 })
+	if !a.SendBlocked() {
+		t.Fatal("the session is not told to route around the hold")
+	}
+	cut := a.brake.Rate()
+	if cut > 0.5*40+1 || cut < boardsBrakeMinRate {
+		t.Fatalf("cut to %v events a second, want about half of 40", cut)
+	}
+	time.Sleep(boardsBrakeHold + 600*time.Millisecond)
+	ev := f.eventsOf("guest_aaaaaa")
+	if n := countIn(ev, hit.Add(100*time.Millisecond), hit.Add(boardsBrakeHold-50*time.Millisecond)); n > 1 {
+		t.Fatalf("%d events during the hold", n)
+	}
+	if n := countIn(ev, hit.Add(boardsBrakeHold), hit.Add(boardsBrakeHold+500*time.Millisecond)); float64(n) > cut*0.5+2 {
+		t.Fatalf("%d events in the 500 ms after the hold, braked to %v a second", n, cut)
+	}
+	if a.SendBlocked() {
+		t.Fatal("still blocked after the hold")
+	}
+	if n := logged("RATE_LIMITED"); n != 1 {
+		t.Fatalf("%d RATE_LIMITED lines for one burst of refusals, want 1", n)
+	}
+	waitFor(t, 5*time.Second, "the brake lets go", func() bool { return logged("the brake let go") == 1 })
+	if a.brake.Rate() != 0 {
+		t.Fatalf("the brake let go at %v a second", a.brake.Rate())
+	}
+	// The next refusal is the next cut, and the next line.
+	f.mu.Lock()
+	f.refuseUntil = time.Now().Add(100 * time.Millisecond)
+	f.mu.Unlock()
+	waitFor(t, 2*time.Second, "a second cut", func() bool { return logged("RATE_LIMITED") == 2 })
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	t.Logf("cut to %.1f/s; %d events refused in all", cut, f.rateLimited)
+}
+
+// A board deleted under the carrier (213 "Presentation deleted", then the
+// server lets go) is left alone for minutes: no socket, and a look - a guest
+// sign-in - only at each step of the backoff, every step longer while the
+// sign-in says 250 "no such board". Here the steps are milliseconds.
+func TestBoardsLeavesADeletedBoardAlone(t *testing.T) {
+	prev := boardsGoneBackoff
+	boardsGoneBackoff = []time.Duration{300 * time.Millisecond, 600 * time.Millisecond, 900 * time.Millisecond}
+	t.Cleanup(func() { boardsGoneBackoff = prev })
+	logged := logLines(t)
+	f := newFakeSocketBoard()
+	host := startFakeBoard(t, f)
+	a := fakeCarrier(t)
+	var mu sync.Mutex
+	var looks []time.Time
+	a.auth = func(hash, name string) (boardsInfo, error) {
+		mu.Lock()
+		looks = append(looks, time.Now())
+		n := len(looks)
+		mu.Unlock()
+		if n <= 2 {
+			return boardsInfo{}, &boardsGoneError{why: `request-guest-token: {"error":{"code":250}}`}
+		}
+		f.mu.Lock()
+		f.deleted = false // a board again (a test only: a deleted one stays deleted)
+		f.mu.Unlock()
+		return fakeGuest(host, name), nil
+	}
+	go a.connectLoop(fakeGuest(host, "guest_aaaaaa"))
+	waitFor(t, 3*time.Second, "carrier up", a.IsConnected)
+
+	f.mu.Lock()
+	f.deleted = true
+	f.mu.Unlock()
+	deleted := time.Now()
+	if err := a.Send([]byte("into a deleted board")); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, 2*time.Second, "carrier down", func() bool { return !a.IsConnected() })
+	f.mu.Lock()
+	sockets := f.sockets
+	f.mu.Unlock()
+	waitFor(t, 5*time.Second, "carrier up on the board again", a.IsConnected)
+
+	mu.Lock()
+	got := append([]time.Time(nil), looks...)
+	mu.Unlock()
+	if len(got) != 3 {
+		t.Fatalf("%d looks, want 3 (gone, gone, there)", len(got))
+	}
+	last := deleted
+	for i, at := range got {
+		if gap := at.Sub(last); gap < boardsGoneBackoff[i] {
+			t.Fatalf("look %d came %v after the one before, want at least %v", i+1, gap, boardsGoneBackoff[i])
+		}
+		last = at
+	}
+	f.mu.Lock()
+	dialed := f.sockets - sockets
+	f.mu.Unlock()
+	if dialed != 1 {
+		t.Fatalf("%d sockets, want 1: only once the sign-in let a guest in", dialed)
+	}
+	a.goneMu.Lock()
+	streak := a.goneStreak
+	a.goneMu.Unlock()
+	if streak != 0 {
+		t.Fatalf("streak %d after the join", streak)
+	}
+	if n := logged("the board is gone"); n != 3 {
+		t.Fatalf("%d 'the board is gone' lines, want 3", n)
+	}
+	if n := logged("lets a guest in again"); n != 1 {
+		t.Fatalf("%d 'lets a guest in again' lines, want 1", n)
+	}
+}
+
+// Start on a board that is gone does not ask again before the next look is
+// due: the session's restarts come every few seconds, the looks minutes apart.
+func TestBoardsStartLeavesADeletedBoardAlone(t *testing.T) {
+	prev := boardsGoneBackoff
+	boardsGoneBackoff = []time.Duration{300 * time.Millisecond}
+	t.Cleanup(func() { boardsGoneBackoff = prev })
+	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+testBoardHash, transport.DefaultConfig())
+	t.Cleanup(func() { _ = tr.Stop() })
+	var looks atomic.Int32
+	tr.auth = func(hash, name string) (boardsInfo, error) {
+		looks.Add(1)
+		return boardsInfo{}, &boardsGoneError{why: `request-guest-token: {"error":{"code":250}}`}
+	}
+	if err := tr.Start(); !isBoardsGone(err) || looks.Load() != 1 {
+		t.Fatalf("Start: %v, %d looks", err, looks.Load())
+	}
+	if err := tr.Start(); !isBoardsGone(err) || looks.Load() != 1 {
+		t.Fatalf("Start again at once: %v, %d looks, want no new one", err, looks.Load())
+	}
+	time.Sleep(400 * time.Millisecond) // past the step and its jitter
+	if err := tr.Start(); !isBoardsGone(err) || looks.Load() != 2 {
+		t.Fatalf("Start after the step: %v, %d looks, want 2", err, looks.Load())
+	}
+}
+
+// Live (2026-12-11), after a 213 "Presentation deleted" the board's sign-in
+// still let guests in while its socket answered the handshake 404, and the
+// carrier signed in every half minute. A 404 to a fresh sign-in is the board
+// gone: a look - a sign-in and one handshake - only at each backoff step.
+func TestBoardsLeavesABoardWhoseSocketIsGone(t *testing.T) {
+	prev := boardsGoneBackoff
+	boardsGoneBackoff = []time.Duration{300 * time.Millisecond, 600 * time.Millisecond}
+	t.Cleanup(func() { boardsGoneBackoff = prev })
+	logged := logLines(t)
+	f := newFakeSocketBoard()
+	f.socket404 = true
+	host := startFakeBoard(t, f)
+	a := fakeCarrier(t)
+	var signIns atomic.Int32
+	a.auth = func(hash, name string) (boardsInfo, error) {
+		signIns.Add(1)
+		return fakeGuest(host, name), nil
+	}
+	go a.connectLoop(fakeGuest(host, "guest_aaaaaa"))
+	waitFor(t, 3*time.Second, "three handshakes", func() bool {
+		f.mu.Lock()
+		defer f.mu.Unlock()
+		return len(f.dials) >= 3
+	})
+	f.mu.Lock()
+	dials := append([]time.Time(nil), f.dials...)
+	f.socket404 = false // the next look finds the board
+	f.mu.Unlock()
+	for i, step := range boardsGoneBackoff {
+		if gap := dials[i+1].Sub(dials[i]); gap < step {
+			t.Fatalf("handshake %d came %v after the one before, want at least %v", i+2, gap, step)
+		}
+	}
+	if n := signIns.Load(); n != int32(len(dials)-1) {
+		t.Fatalf("%d sign-ins for %d handshakes, want one before each after the first", n, len(dials))
+	}
+	waitFor(t, 3*time.Second, "carrier up once the socket knows the board", a.IsConnected)
+	a.goneMu.Lock()
+	streak := a.goneStreak
+	a.goneMu.Unlock()
+	if streak != 0 {
+		t.Fatalf("streak %d after the join", streak)
+	}
+	if n := logged("answers 404 to a fresh sign-in"); n != 3 {
+		t.Fatalf("%d 'answers 404' lines, want 3", n)
+	}
+}
+
+// A 404 from the socket of an older sign-in may mean only a stale token or
+// socket server: the carrier signs in again at once, not after reauthAfter
+// short connections, and a 404 to that sign-in is the board gone.
+func TestBoardsSignsInAgainWhenTheSocketForgetsTheBoard(t *testing.T) {
+	prev := boardsGoneBackoff
+	boardsGoneBackoff = []time.Duration{time.Minute}
+	t.Cleanup(func() { boardsGoneBackoff = prev })
+	logged := logLines(t)
+	f := newFakeSocketBoard()
+	host := startFakeBoard(t, f)
+	a := fakeCarrier(t)
+	var signIns atomic.Int32
+	a.auth = func(hash, name string) (boardsInfo, error) {
+		signIns.Add(1)
+		return fakeGuest(host, name), nil
+	}
+	go a.connectLoop(fakeGuest(host, "guest_aaaaaa"))
+	waitFor(t, 3*time.Second, "carrier up", a.IsConnected)
+	f.mu.Lock()
+	f.socket404 = true
+	f.mu.Unlock()
+	for _, p := range f.peers() {
+		p.send("41") // the server lets go of the socket
+	}
+	waitFor(t, 5*time.Second, "the board found gone", func() bool { return logged("answers 404 to a fresh sign-in") == 1 })
+	if n := signIns.Load(); n != 1 {
+		t.Fatalf("%d sign-ins, want 1, right after the first 404", n)
+	}
+	if n := logged("since its socket did not know the board"); n != 1 {
+		t.Fatalf("%d 'did not know the board' lines, want 1", n)
+	}
+	f.mu.Lock()
+	dials := len(f.dials)
+	f.mu.Unlock()
+	if dials != 3 {
+		t.Fatalf("%d handshakes, want 3: the join, the stale 404, the fresh 404", dials)
+	}
+}
+
+// ready says when take would spend an event, and spends nothing itself: the
+// batching layer looks before it builds a batch, and Send takes afterwards.
+func TestBoardsPaceReadySpendsNothing(t *testing.T) {
+	p := newBoardsPace(10, 5)
+	now := time.Now()
+	if w := p.ready(now, boardsPaceReserve); w != 0 {
+		t.Fatalf("a full budget: ready %v", w)
+	}
+	for i := 0; i < 2; i++ { // 5 tokens, 3 of them the drops' reserve
+		if w := p.take(now, boardsPaceReserve); w != 0 {
+			t.Fatalf("take %d: %v", i+1, w)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if w := p.ready(now, boardsPaceReserve); w != 100*time.Millisecond {
+			t.Fatalf("look %d: ready %v, want 100ms (an event at 10 a second)", i+1, w)
+		}
+	}
+	if w := p.take(now.Add(100*time.Millisecond), boardsPaceReserve); w != 0 {
+		t.Fatalf("take once the slot came: %v", w)
+	}
+}
+
+// The slot wait holds nothing while no socket is up: Send fails then, and
+// the batching layer retries.
+func TestBoardsSlotWaitWithoutASocket(t *testing.T) {
+	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+testBoardHash, transport.DefaultConfig())
+	t.Cleanup(func() { _ = tr.Stop() })
+	done := make(chan bool, 1)
+	go func() { done <- tr.WaitSendSlot(nil) }()
+	select {
+	case waited := <-done:
+		if waited {
+			t.Fatal("waited with no socket up")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("WaitSendSlot held with no socket up")
+	}
+}
+
+// On a live socket the slot wait lasts until the budget allows an event, and
+// the event then goes without a wait of its own.
+func TestBoardsSlotWaitOnASocket(t *testing.T) {
+	f := newFakeSocketBoard()
+	host := startFakeBoard(t, f)
+	a := joinFakeBoard(t, host, "guest_aaaaaa")
+	waitFor(t, 3*time.Second, "carrier up", a.IsConnected)
+	sess := a.session.Load()
+	sess.pace.mu.Lock()
+	sess.pace.tokens, sess.pace.last = boardsPaceReserve, time.Now() // the data's share spent
+	sess.pace.mu.Unlock()
+	began := time.Now()
+	if !a.WaitSendSlot(nil) {
+		t.Fatal("did not wait with the budget spent")
+	}
+	want := time.Duration(float64(time.Second) / a.eventRate)
+	if took := time.Since(began); took < want*8/10 {
+		t.Fatalf("waited %v, want about %v (one event at %.0f a second)", took, want, a.eventRate)
+	}
+	began = time.Now()
+	if err := a.Send([]byte("right after the slot")); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(began); took > want/2 {
+		t.Fatalf("Send waited %v after the slot wait", took)
+	}
+}
+
+// The guest sign-in tells a deleted board (HTTP 200 {"error":{"code":250}}, no
+// token) from any other failure.
+func TestBoardsSignInSeesADeletedBoard(t *testing.T) {
+	var gone atomic.Bool
+	gone.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "GET" {
+			http.Redirect(w, r, "https://"+boardsBase+"/", http.StatusFound)
+			return
+		}
+		if gone.Load() {
+			_, _ = w.Write([]byte(`{"error":{"code":250}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"redirect":"https://boards.yandex.ru"}`))
+	}))
+	defer srv.Close()
+	prev := boardsAPITransport
+	boardsAPITransport = toServer{srv}
+	t.Cleanup(func() { boardsAPITransport = prev })
+	tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+testBoardHash, transport.DefaultConfig())
+	if _, err := tr.authorize(testBoardHash, "guest_aaaaaa"); !isBoardsGone(err) || !strings.Contains(err.Error(), "250") {
+		t.Fatalf("a deleted board: %v", err)
+	}
+	gone.Store(false)
+	if _, err := tr.authorize(testBoardHash, "guest_aaaaaa"); err == nil || isBoardsGone(err) {
+		t.Fatalf("no token for another reason: %v, want an error that is not 'gone'", err)
+	}
+}
+
+func TestParseBoardsError(t *testing.T) {
+	for _, c := range []struct {
+		raw      string
+		code     int
+		security string
+		gone     bool
+	}{
+		{`4310294[{"error":{"code":200,"securityCode":"RATE_LIMITED"}}]`, 200, "RATE_LIMITED", false},
+		{`431945[{"error":{"code":213,"description":"Presentation deleted: presentation=9e7e75eb"}}]`, 213, "", true},
+		{`{"error":{"code":250}}`, 250, "", true},
+		{`{"error":{"code":"250"}}`, 250, "", true},
+		{`4312[{"error":{"code":200,"securityCode":"PAYLOAD_TOO_LARGE"}}]`, 200, "PAYLOAD_TOO_LARGE", false},
+	} {
+		e := parseBoardsError([]byte(c.raw))
+		if e == nil || e.code != c.code || e.securityCode != c.security || boardsGoneCode(e.code) != c.gone {
+			t.Fatalf("%s: %+v", c.raw, e)
+		}
+	}
+	for _, raw := range []string{`4312[{"result":true}]`, `{"redirect":"https://boards.yandex.ru"}`, ``, `43`} {
+		if e := parseBoardsError([]byte(raw)); e != nil {
+			t.Fatalf("%s: %+v, want no error", raw, e)
+		}
 	}
 }

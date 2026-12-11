@@ -37,6 +37,22 @@ var ErrCarrierStuck = errors.New("batched transport: the carrier takes nothing")
 // ErrQueueFull is what TrySend returns when the control queue has no room.
 var ErrQueueFull = errors.New("batched transport: control queue full")
 
+// SendPacer is a carrier that spaces its messages out - a budget of so many a
+// second, like Yandex Boards' events - and waits for that budget in Send.
+// WaitSendSlot returns once a Send would go without waiting for the budget,
+// or at once when stop closes or the carrier is not up to take a message
+// (its Send then fails as it would); waited says whether it waited at all.
+//
+// BatchedTransport waits for the slot before it builds a batch. With the wait
+// in Send alone the batch was built first, so a packet that came during the
+// wait missed that message and waited for the next slot too: live
+// (2026-12-11, Boards at 25 events a second) a small HTTPS request took
+// ~0.4 s longer than at 60. Wrappers between the two (EncryptedTransport,
+// the frame demux) pass the wait down.
+type SendPacer interface {
+	WaitSendSlot(stop <-chan struct{}) (waited bool)
+}
+
 // BatchedTransport replaces the old per-packet CompressedTransport. It queues
 // outgoing tunnel packets, coalesces bursts into a single framed+zstd batch per
 // inner transport message, and splits batches back into packets on receive.
@@ -394,6 +410,14 @@ func (b *BatchedTransport) recordSendError(err error) {
 	utils.Debugf("[BATCH] send error (total=%d): %v", b.sendErrors.Load(), err)
 }
 
+// waitSlot waits for a paced carrier's next slot (SendPacer); whether it waited.
+func (b *BatchedTransport) waitSlot() bool {
+	if p, ok := b.Transport.(SendPacer); ok {
+		return p.WaitSendSlot(b.stopCh)
+	}
+	return false
+}
+
 // retryWait is the pause before the pending batch is offered to the carrier again, given how long the
 // carrier has been refusing: a hiccup is retried at once, a carrier that stays down every half second.
 func retryWait(failing time.Duration) time.Duration {
@@ -432,6 +456,15 @@ func (b *BatchedTransport) flushLoop() {
 				}
 			}
 		}
+		// A paced carrier's slot is waited for before the batch is built, so
+		// what comes during the wait goes into this batch (see SendPacer).
+		paced := b.waitSlot()
+		select {
+		case <-b.stopCh:
+			utils.Debugf("[BATCH] flushLoop: stop while waiting for the carrier's slot, exiting")
+			return
+		default:
+		}
 		batch := [][]byte{first}
 		size := 2 + len(first)
 
@@ -468,9 +501,11 @@ func (b *BatchedTransport) flushLoop() {
 		// after a pause (a SYN, a request, an ACK) goes out at once. Lingering
 		// only pays while packets keep coming. Done for carriers whose messages
 		// are cheap; one that is rate limited in messages keeps coalescing.
+		// After waiting for a paced carrier's slot there is no linger: the
+		// wait was one, and the slot is there now.
 		idle := b.gate.cheapBytes && len(batch) == 1 &&
 			time.Since(b.lastFlush) > time.Duration(b.lingerMs)*time.Millisecond
-		if !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
+		if !paced && !idle && carry == nil && b.lingerMs > 0 && size < b.maxBatchBytes && len(batch) < b.maxBatchCount {
 			timer := time.NewTimer(time.Duration(b.lingerMs) * time.Millisecond)
 		linger:
 			for size < b.maxBatchBytes && len(batch) < b.maxBatchCount {

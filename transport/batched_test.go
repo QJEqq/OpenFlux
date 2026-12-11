@@ -2,6 +2,7 @@ package transport
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
@@ -397,5 +398,157 @@ func TestBatchedTransportLoneIdlePacketIsNotLingeredOnCheapCarrier(t *testing.T)
 	}
 	if d := send(false); d < 150*time.Millisecond {
 		t.Fatalf("carrier with costly messages must still coalesce, packet went after %v", d)
+	}
+}
+
+// pacedTransport is a carrier with a budget of one message per interval,
+// waited for in Send, as a board's events are. Every packet sent through it
+// carries the time it was handed to the batching layer, and delays collects
+// how long each one took to go out.
+type pacedTransport struct {
+	fakeTransport
+	interval time.Duration
+
+	pmu    sync.Mutex
+	next   time.Time // when the next message may go
+	delays []time.Duration
+}
+
+func (p *pacedTransport) Send(data []byte) error {
+	for {
+		p.pmu.Lock()
+		now := time.Now()
+		if !now.Before(p.next) {
+			p.next = now.Add(p.interval)
+			p.pmu.Unlock()
+			break
+		}
+		wait := p.next.Sub(now)
+		p.pmu.Unlock()
+		time.Sleep(wait)
+	}
+	pkts, err := decodeBatch(data)
+	if err != nil {
+		return err
+	}
+	now := time.Now()
+	p.pmu.Lock()
+	for _, pkt := range pkts {
+		p.delays = append(p.delays, now.Sub(time.Unix(0, int64(binary.BigEndian.Uint64(pkt)))))
+	}
+	p.pmu.Unlock()
+	return nil
+}
+
+func (p *pacedTransport) untilSlot() time.Duration {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return time.Until(p.next)
+}
+
+func (p *pacedTransport) sentDelays() []time.Duration {
+	p.pmu.Lock()
+	defer p.pmu.Unlock()
+	return append([]time.Duration(nil), p.delays...)
+}
+
+// pacerTransport is a pacedTransport whose slot can be waited for ahead.
+type pacerTransport struct{ *pacedTransport }
+
+func (p pacerTransport) WaitSendSlot(stop <-chan struct{}) bool {
+	waited := false
+	for {
+		d := p.untilSlot()
+		if d <= 0 {
+			return waited
+		}
+		waited = true
+		timer := time.NewTimer(d)
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			return waited
+		}
+	}
+}
+
+// A packet handed over while a paced carrier waits for its next slot goes in
+// that slot's message: the batch is built once the slot is there. With the
+// wait in Send alone the batch was built before it, and a packet that came
+// meanwhile waited for that slot and the next one.
+func TestBatchedTransportBuildsTheBatchWhenThePacedSlotComes(t *testing.T) {
+	const interval = 100 * time.Millisecond
+	worst := func(pacer bool) time.Duration {
+		p := &pacedTransport{interval: interval}
+		var inner Transport = p
+		if pacer {
+			inner = pacerTransport{p}
+		}
+		b := NewBatchedTransport(inner)
+		if err := b.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer b.Stop()
+		const packets = 100 // one every 10 ms for a second, a steady stream
+		for i := 0; i < packets; i++ {
+			pkt := make([]byte, 64)
+			binary.BigEndian.PutUint64(pkt, uint64(time.Now().UnixNano()))
+			if err := b.Send(pkt); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		deadline := time.Now().Add(3 * time.Second)
+		for len(p.sentDelays()) < packets {
+			if time.Now().After(deadline) {
+				t.Fatalf("pacer=%v: %d of %d packets went out", pacer, len(p.sentDelays()), packets)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		var w time.Duration
+		for _, d := range p.sentDelays() {
+			w = max(w, d)
+		}
+		return w
+	}
+	if w := worst(true); w > interval*3/2 {
+		t.Fatalf("with the slot awaited first a packet waited up to %v, want under %v", w, interval*3/2)
+	}
+	if w := worst(false); w < interval*3/2 {
+		t.Fatalf("without SendPacer the worst wait was only %v: the fake no longer shows the double wait", w)
+	}
+}
+
+// EncryptedTransport and the frame demux between the batching layer and the
+// carrier pass the slot wait down to it, as the Session stacks them.
+func TestSlotWaitPassesThroughTheSessionStack(t *testing.T) {
+	p := &pacedTransport{interval: 50 * time.Millisecond}
+	d := newFrameDemux(pacerTransport{p}, "paced")
+	enc, err := NewEncryptedTransport(d.side(true), "a sufficiently long shared secret", "document", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var stack Transport = enc
+	pacer, ok := stack.(SendPacer)
+	if !ok {
+		t.Fatal("EncryptedTransport is not a SendPacer")
+	}
+	began := time.Now()
+	p.pmu.Lock()
+	p.next = began.Add(50 * time.Millisecond) // the key derivation above takes its time
+	p.pmu.Unlock()
+	if !pacer.WaitSendSlot(nil) {
+		t.Fatal("the wait did not reach the paced carrier")
+	}
+	if took := time.Since(began); took < 40*time.Millisecond {
+		t.Fatalf("returned after %v, before the carrier's slot", took)
+	}
+	plain, err := NewEncryptedTransport(newFrameDemux(&fakeTransport{}, "plain").side(true), "a sufficiently long shared secret", "document", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plain.WaitSendSlot(nil) {
+		t.Fatal("a carrier that does not pace was waited for")
 	}
 }

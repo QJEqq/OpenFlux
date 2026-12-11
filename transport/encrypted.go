@@ -449,6 +449,15 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return aead, nil
 }
 
+// WaitSendSlot passes the wait for a paced carrier's slot down (SendPacer):
+// one record goes out per batch, so the carrier's slot is the batch's.
+func (e *EncryptedTransport) WaitSendSlot(stop <-chan struct{}) bool {
+	if p, ok := e.Transport.(SendPacer); ok {
+		return p.WaitSendSlot(stop)
+	}
+	return false
+}
+
 func (e *EncryptedTransport) Send(data []byte) error {
 	r := e.ring
 	keys := r.sendKeys()
