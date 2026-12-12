@@ -51,9 +51,9 @@ func CreateBoard(ctx context.Context, cookies map[string]string, name string) (s
 		cs = append(cs, &http.Cookie{Name: k, Value: v, Path: "/"})
 	}
 	jar.SetCookies(u, cs)
-	owner := &http.Client{Jar: jar, Transport: carrierTransport(""), Timeout: 20 * time.Second}
+	owner := &http.Client{Jar: jar, Transport: boardsHTTPTransport(""), Timeout: 20 * time.Second}
 	guest := &http.Client{
-		Transport: carrierTransport(""),
+		Transport: boardsHTTPTransport(""),
 		Timeout:   20 * time.Second,
 		CheckRedirect: func(*http.Request, []*http.Request) error {
 			return http.ErrUseLastResponse
@@ -68,11 +68,14 @@ func createBoard(ctx context.Context, owner, guest *http.Client, name string) (s
 	if name == "" {
 		name = "Доска"
 	}
-	csrf, err := boardsInitCSRF(ctx, owner)
+	// Two people with a browser each: the owner, who has the commonest one and
+	// the same for every board, and the guest who tries the link.
+	me, visitor := commonBoardsBrowser(time.Now()), newBoardsLook("", "", false)
+	csrf, err := boardsInitCSRF(ctx, owner, me)
 	if err != nil {
 		return "", fmt.Errorf("init-csrf: %w", err)
 	}
-	hash, csrf, err := boardsMakeWhiteboard(ctx, owner, name, csrf)
+	hash, csrf, err := boardsMakeWhiteboard(ctx, owner, me, name, csrf)
 	if err != nil {
 		return "", fmt.Errorf("make-whiteboard: %w", err)
 	}
@@ -81,14 +84,14 @@ func createBoard(ctx context.Context, owner, guest *http.Client, name string) (s
 	}
 	boardURL := "https://" + boardsBase + "/whiteboard/?hash=" + hash
 
-	if csrf, err = boardsOwnerCall(ctx, owner, "start-whiteboard", map[string]interface{}{"hash": hash}, csrf); err != nil {
+	if csrf, err = boardsOwnerCall(ctx, owner, me, "start-whiteboard", map[string]interface{}{"hash": hash}, csrf); err != nil {
 		return "", fmt.Errorf("start-whiteboard: %w", err)
 	}
 	// Guest mode is a property of the presentation: the boards guests can join
 	// carry guest_mode:true, guest_role:1 (seen in get-whiteboard-info). The
 	// editor writes properties with update-dashboard-presentation; the cabinet
 	// only has the switch-off (disable-presentation-guest-mode).
-	if _, err = boardsOwnerCall(ctx, owner, "update-dashboard-presentation", map[string]interface{}{
+	if _, err = boardsOwnerCall(ctx, owner, me, "update-dashboard-presentation", map[string]interface{}{
 		"media": hash,
 		"properties": map[string]interface{}{
 			"guest_mode": true, "guest_role": 1, "guest_password": nil, "guest_password_expiration_date": nil,
@@ -109,7 +112,7 @@ func createBoard(ctx context.Context, owner, guest *http.Client, name string) (s
 			}
 		}
 		var open bool
-		if open, why = boardsGuestCanJoin(ctx, guest, hash); open {
+		if open, why = boardsGuestCanJoin(ctx, guest, visitor, hash); open {
 			return boardURL, nil
 		}
 	}
@@ -126,9 +129,9 @@ var (
 // boardsOwnerCall makes one owner (cabinet) call the way wbpost does: the
 // current csrf goes into the content, and a csrf in the answer replaces it.
 // It returns the csrf to use next.
-func boardsOwnerCall(ctx context.Context, client *http.Client, action string, content map[string]interface{}, csrf string) (string, error) {
+func boardsOwnerCall(ctx context.Context, client *http.Client, b boardsBrowser, action string, content map[string]interface{}, csrf string) (string, error) {
 	content["csrf"] = csrf
-	req, err := boardsCabinetRequest(ctx, action, content)
+	req, err := boardsCabinetRequest(ctx, b, action, content)
 	if err != nil {
 		return csrf, err
 	}
@@ -153,12 +156,11 @@ func boardsOwnerCall(ctx context.Context, client *http.Client, action string, co
 // must set token_<hash>. A captcha or a network error cannot tell either way
 // and counts as open (the carrier solves the PoW captcha itself); a refusal
 // comes back with the server's answer.
-func boardsGuestCanJoin(ctx context.Context, guest *http.Client, hash string) (bool, string) {
+func boardsGuestCanJoin(ctx context.Context, guest *http.Client, as boardsLook, hash string) (bool, string) {
 	c := *guest
 	c.Jar, _ = cookiejar.New(nil)
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://"+boardsBase+"/whiteboard/?hash="+hash, nil)
-	req.Header.Set("User-Agent", boardsUA)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+	as.browser.openPage(req.Header)
 	resp, err := c.Do(req)
 	if err != nil {
 		return true, "не проверить: " + err.Error()
@@ -168,7 +170,7 @@ func boardsGuestCanJoin(ctx context.Context, guest *http.Client, hash string) (b
 	if loc := resp.Header.Get("Location"); strings.Contains(loc, "captcha") {
 		return true, "не проверить: капча"
 	}
-	tokenReq := apiRequest(hash, "request-guest-token", map[string]string{"name": "guest_" + randomHex(3), "hash": hash}).WithContext(ctx)
+	tokenReq := apiRequest(as.browser, hash, "request-guest-token", map[string]string{"name": as.name, "hash": hash}).WithContext(ctx)
 	resp, err = c.Do(tokenReq)
 	if err != nil {
 		return true, "не проверить: " + err.Error()
@@ -187,7 +189,7 @@ func boardsGuestCanJoin(ctx context.Context, guest *http.Client, hash string) (b
 // boardsCabinetRequest builds an authenticated POST /api call from the cabinet
 // (Referer /cabinet/, not /guest/): action + base64(JSON content), same body
 // shape as apiRequest but for the owner flow.
-func boardsCabinetRequest(ctx context.Context, action string, content interface{}) (*http.Request, error) {
+func boardsCabinetRequest(ctx context.Context, b boardsBrowser, action string, content interface{}) (*http.Request, error) {
 	raw, _ := json.Marshal(content)
 	body, _ := json.Marshal(map[string]string{
 		"action":  action,
@@ -197,11 +199,7 @@ func boardsCabinetRequest(ctx context.Context, action string, content interface{
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", boardsUA)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
-	req.Header.Set("Origin", "https://"+boardsBase)
+	b.callAPI(req.Header)
 	req.Header.Set("Referer", "https://"+boardsBase+"/cabinet/")
 	return req, nil
 }
@@ -239,8 +237,8 @@ func boardsDo(client *http.Client, req *http.Request, out interface{}) error {
 // boardsInitCSRF bootstraps a csrf token: init-csrf needs no prior token and
 // returns one in {"csrf": ...}. An empty csrf means the cookies are not a live
 // signed-in Yandex session.
-func boardsInitCSRF(ctx context.Context, client *http.Client) (string, error) {
-	req, err := boardsCabinetRequest(ctx, "init-csrf", map[string]interface{}{})
+func boardsInitCSRF(ctx context.Context, client *http.Client, b boardsBrowser) (string, error) {
+	req, err := boardsCabinetRequest(ctx, b, "init-csrf", map[string]interface{}{})
 	if err != nil {
 		return "", err
 	}
@@ -262,8 +260,8 @@ func boardsInitCSRF(ctx context.Context, client *http.Client) (string, error) {
 
 // boardsMakeWhiteboard creates the board and returns its hash and the csrf to
 // use next. access_type 10 is what the cabinet's "Новая доска" sends.
-func boardsMakeWhiteboard(ctx context.Context, client *http.Client, name, csrf string) (string, string, error) {
-	req, err := boardsCabinetRequest(ctx, "make-whiteboard", map[string]interface{}{
+func boardsMakeWhiteboard(ctx context.Context, client *http.Client, b boardsBrowser, name, csrf string) (string, string, error) {
+	req, err := boardsCabinetRequest(ctx, b, "make-whiteboard", map[string]interface{}{
 		"name":        name,
 		"access_type": 10,
 		"csrf":        csrf,

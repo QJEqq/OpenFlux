@@ -50,6 +50,13 @@ type fakeSocketBoard struct {
 	// or a subscription is answered 213 "Presentation deleted", then "41".
 	deleted bool
 
+	// rename is what the board makes of a guest's name in what it says (nil:
+	// nothing).
+	rename func(string) string
+
+	// subscribed is given the data of every subscription (nil: nobody asks).
+	subscribed func(data json.RawMessage)
+
 	// relay delays every broadcast (the board's own latency), keeping the
 	// order for each receiver.
 	relay time.Duration
@@ -63,6 +70,33 @@ type fakeSocketBoard struct {
 	dropEntries []json.RawMessage      // every entry of every drop-objects
 	dropEvents  int
 	modifies    int
+
+	// strip: object properties the board does not keep - it stores and
+	// hands on a modify-objects without them.
+	strip []string
+}
+
+// stripped is objects without the properties the board does not keep.
+func (f *fakeSocketBoard) stripped(objs []json.RawMessage) []json.RawMessage {
+	if len(f.strip) == 0 {
+		return objs
+	}
+	out := make([]json.RawMessage, 0, len(objs))
+	for _, o := range objs {
+		var m map[string]json.RawMessage
+		var attrs map[string]json.RawMessage
+		if json.Unmarshal(o, &m) != nil || json.Unmarshal(m["_attributes_"], &attrs) != nil {
+			out = append(out, o)
+			continue
+		}
+		for _, k := range f.strip {
+			delete(attrs, k)
+		}
+		m["_attributes_"], _ = json.Marshal(attrs)
+		raw, _ := json.Marshal(m)
+		out = append(out, raw)
+	}
+	return out
 }
 
 type fakeSock struct {
@@ -220,10 +254,18 @@ func (f *fakeSocketBoard) snapshotBody(s *fakeSock, old bool) string {
 	return string(body)
 }
 
+// nameOf is the name the board gives a guest in what it says.
+func (f *fakeSocketBoard) nameOf(s *fakeSock) string {
+	if f.rename != nil {
+		return f.rename(s.name)
+	}
+	return s.name
+}
+
 func (f *fakeSocketBoard) broadcast(action string, s *fakeSock, objects interface{}) {
 	out, _ := json.Marshal([]interface{}{"dashboard", map[string]interface{}{
 		"action": action,
-		"data":   map[string]interface{}{"session": "", "participant": s.hash, "name": s.name, "objects": objects},
+		"data":   map[string]interface{}{"session": "", "participant": s.hash, "name": f.nameOf(s), "objects": objects},
 	}})
 	f.mu.Lock()
 	relay := f.relay
@@ -310,6 +352,9 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 			f.gone(s, ack)
 			return
 		}
+		if f.subscribed != nil {
+			f.subscribed(env.Data)
+		}
 		f.mu.Lock()
 		s.name = data.Options.Participant.Name
 		s.hash = fmt.Sprintf("%032x", f.sockets)
@@ -321,7 +366,7 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 			return
 		}
 		s.send(`42["dashboard",{"action":"participant-rights-snapshot-supported","data":{}}]`)
-		joined := fmt.Sprintf(`42["dashboard",{"action":"participant-connected","data":{"participant":{"session":"","hash":%q,"name":%q,"editor":true}}}]`, s.hash, s.name)
+		joined := fmt.Sprintf(`42["dashboard",{"action":"participant-connected","data":{"participant":{"session":"","hash":%q,"name":%q,"editor":true}}}]`, s.hash, f.nameOf(s))
 		for _, p := range f.peers() {
 			p.send(joined)
 		}
@@ -336,7 +381,8 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 	case "modify-objects":
 		f.mu.Lock()
 		f.modifies++
-		for _, o := range data.Objects {
+		objs := f.stripped(data.Objects)
+		for _, o := range objs {
 			var h struct {
 				Hash string `json:"hash"`
 			}
@@ -344,7 +390,7 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 			f.objects[h.Hash] = o
 		}
 		f.mu.Unlock()
-		f.broadcast("server-modify-objects", s, data.Objects)
+		f.broadcast("server-modify-objects", s, objs)
 		s.send("43" + ack + `[{"result":true}]`)
 	case "drop-objects":
 		var gone []map[string]string
@@ -369,6 +415,12 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 
 // startFakeBoard serves f over TLS and points the board socket's TLS at it.
 func startFakeBoard(t *testing.T, f *fakeSocketBoard) string {
+	t.Helper()
+	return startFakeBoardWith(t, f)
+}
+
+// startFakeBoardWith is startFakeBoard with a handler around the board.
+func startFakeBoardWith(t *testing.T, f http.Handler) string {
 	t.Helper()
 	srv := httptest.NewTLSServer(f)
 	pool := x509.NewCertPool()

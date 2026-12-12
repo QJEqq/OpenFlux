@@ -17,6 +17,11 @@ type TransportConfig struct {
 	// route, or netbind.NetworkCellular, NetworkWiFi, NetworkEthernet, so
 	// a Session's carriers may leave through different networks.
 	Network string
+	// LookSeed is a secret of the channel (see the LookSeed function) that a
+	// carrier draws its looks from, if it has any to choose: the name and the
+	// browser of a Boards guest. They are then the same at every start, and
+	// nobody else can work them out. "" - they are drawn anew.
+	LookSeed string
 }
 
 type Transport interface {

@@ -30,7 +30,8 @@ type Options struct {
 	// Base is the transport configuration every carrier starts from.
 	Base transport.TransportConfig
 	// IsExit is this process's role: a cupsonline client never creates rooms,
-	// oneme picks receiver or caller, direct listens or dials.
+	// oneme picks receiver or caller, direct listens or dials, a boards exit
+	// and client join under names that cannot be the same.
 	IsExit bool
 	// LowMemory is for phones (above all the iOS Network Extension): a shorter
 	// queue and the slim Volga profile.
@@ -88,7 +89,9 @@ func New(typ, url string, params map[string]interface{}, o Options) (transport.T
 		}
 		return t, nil
 	case "boards":
-		return yandex.NewBoardsTransport(url, base), nil
+		t := yandex.NewBoardsTransport(url, base)
+		t.SetExit(o.IsExit) // the two sides go by names from different lists
+		return t, nil
 	case "mailru":
 		return mailru.NewMailruDocsTransport(url, base), nil
 	case "cupsonline":

@@ -962,6 +962,7 @@ DEPRECATED (removed in v2)
 			sessionContext, utils.Sha256Hex([]byte(sessionContext)), len(contextAlternates))
 		log.Printf("Encryption context: sha256 %s", utils.Sha256Short([]byte(sessionContext)))
 	}
+	config.LookSeed = transport.LookSeed(secret, sessionContext)
 
 	// Decide whether we run the full Session path (encryption + negotiate)
 	// or the legacy single-transport path.

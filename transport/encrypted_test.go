@@ -107,6 +107,31 @@ func TestEncryptedTransportRequiresStrongSecret(t *testing.T) {
 	}
 }
 
+// The seed of a channel's looks is the channel's own, costs no scrypt beside
+// the encryption's, and is there only with a secret that encryption accepts.
+func TestLookSeed(t *testing.T) {
+	secret := "look-seed-test-secret-0123456789"
+	before := scryptRuns.Load()
+	seed := LookSeed(secret, "look-ctx-a")
+	if _, err := NewEncryptedTransport(&fakeTransport{}, secret, "look-ctx-a", false); err != nil {
+		t.Fatal(err)
+	}
+	if len(seed) != 64 || LookSeed(secret, "look-ctx-a") != seed {
+		t.Fatalf("seed %q, then %q", seed, LookSeed(secret, "look-ctx-a"))
+	}
+	if got := scryptRuns.Load() - before; got != 1 {
+		t.Fatalf("scrypt ran %d times for the seed and the encryption, want 1", got)
+	}
+	if LookSeed(secret, "look-ctx-b") == seed || LookSeed(secret+"0", "look-ctx-a") == seed {
+		t.Fatal("another channel has the same seed")
+	}
+	for _, none := range []string{"", "too short"} {
+		if got := LookSeed(none, "look-ctx-a"); got != "" {
+			t.Fatalf("secret %q: seed %q", none, got)
+		}
+	}
+}
+
 func TestMasterKeyIsDerivedOncePerSecretAndContext(t *testing.T) {
 	secret := "master-key-cache-test-secret-0123456789"
 	before := scryptRuns.Load()

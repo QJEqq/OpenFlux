@@ -38,6 +38,13 @@ import (
 // its part, let the exit send ~80 events a second for some 10 s of that
 // stream, until its burst of 200 ran out.
 //
+// Measured 2026-12-12, one-off objects / permanent blocks (boardsSlots), both
+// at the new pace: TCP-like, window 10, 89 / 89 KB/s; window 30, 267 / 272;
+// video-like, 94 / 92 ms at the median, 112 / 107 at the 90th percentile. The
+// blocks take up to a quarter fewer events, none being drops. The fake board
+// hands on every rewrite of a block; a live one that merged quick rewrites
+// would lose packets here.
+//
 // About 65 s; run it with
 //
 //	OPENFLUX_BOARDS_SPEED=1 go test -run TestBoardsSpeedModel -v ./transport/yandex/
@@ -51,10 +58,11 @@ func TestBoardsSpeedModel(t *testing.T) {
 		rate, burst float64
 		dropTick    time.Duration
 		slot        bool // the batching layer waits for the carrier's slot first (SendPacer)
+		blocks      bool // both sides know the permanent blocks (else one-off objects)
 	}{
-		{"old pace 60/200, batch before the wait", 60, 200, 150 * time.Millisecond, false},
-		{"new pace 25/40, batch before the wait", 25, 40, 500 * time.Millisecond, false},
-		{"new pace 25/40, slot awaited first", 25, 40, 500 * time.Millisecond, true},
+		{"old pace 60/200, batch before the wait", 60, 200, 150 * time.Millisecond, false, false},
+		{"new pace 25/40, slot awaited first", 25, 40, 500 * time.Millisecond, true, false},
+		{"new pace 25/40, permanent blocks", 25, 40, 500 * time.Millisecond, true, true},
 	}
 	var table []string
 	for _, p := range paces {
@@ -65,13 +73,13 @@ func TestBoardsSpeedModel(t *testing.T) {
 			t.Cleanup(func() { boardsEventRate, boardsEventBurst, boardsDropTick = prevRate, prevBurst, prevTick })
 			for _, w := range []int{10, 30} {
 				t.Run(fmt.Sprintf("tcp-window-%d", w), func(t *testing.T) { // its own pair, stopped at its end
-					kbs, ev := speedWindowed(t, relay, p.slot, w, 6*time.Second)
+					kbs, ev := speedWindowed(t, relay, p.slot, p.blocks, w, 6*time.Second)
 					table = append(table, fmt.Sprintf("%-40s TCP-like, window %2d: %6.1f KB/s; events a second: exit %4.1f, client %4.1f",
 						p.name, w, kbs, ev[0], ev[1]))
 				})
 			}
 			t.Run("video-100KBps", func(t *testing.T) {
-				kbs, p50, p90, ev := speedPaced(t, relay, p.slot, 100, 6*time.Second)
+				kbs, p50, p90, ev := speedPaced(t, relay, p.slot, p.blocks, 100, 6*time.Second)
 				table = append(table, fmt.Sprintf("%-40s video-like, 100 KB/s offered: %6.1f KB/s, one-way p50 %v p90 %v; events a second: exit %4.1f, client %4.1f",
 					p.name, kbs, p50.Round(time.Millisecond), p90.Round(time.Millisecond), ev[0], ev[1]))
 			})
@@ -89,8 +97,9 @@ type noSlotWait struct{ transport.Transport }
 
 // speedPair is an exit and a client carrier on a fake board with the given
 // relay latency, each under the batching layer, signed in to the fake board;
-// slot says whether that layer waits for the carrier's slot (SendPacer).
-func speedPair(t *testing.T, relay time.Duration, slot bool) (exit, client *transport.BatchedTransport, f *fakeSocketBoard) {
+// slot says whether that layer waits for the carrier's slot (SendPacer),
+// blocks whether both know the permanent blocks.
+func speedPair(t *testing.T, relay time.Duration, slot, blocks bool) (exit, client *transport.BatchedTransport, f *fakeSocketBoard) {
 	t.Helper()
 	f = newFakeSocketBoard()
 	f.relay = relay
@@ -98,6 +107,7 @@ func speedPair(t *testing.T, relay time.Duration, slot bool) (exit, client *tran
 	mk := func(name string) *transport.BatchedTransport {
 		tr := NewBoardsTransport("https://"+boardsBase+"/whiteboard/?hash="+testBoardHash, transport.DefaultConfig())
 		tr.auth = func(string, string) (boardsInfo, error) { return fakeGuest(host, name), nil }
+		tr.oldBuild = !blocks
 		var inner transport.Transport = tr
 		if !slot {
 			inner = noSlotWait{tr}
@@ -128,8 +138,8 @@ func eventRates(f *fakeSocketBoard, from, to time.Time) [2]float64 {
 // 1400 random bytes in flight, the client acks every second one (and a lone
 // one after 20 ms). It returns what the client got, in KB a second, after a
 // second of warm-up.
-func speedWindowed(t *testing.T, relay time.Duration, slot bool, window int, run time.Duration) (float64, [2]float64) {
-	exit, client, f := speedPair(t, relay, slot)
+func speedWindowed(t *testing.T, relay time.Duration, slot, blocks bool, window int, run time.Duration) (float64, [2]float64) {
+	exit, client, f := speedPair(t, relay, slot, blocks)
 	const seg = 1400
 	var acked, got atomic.Int64
 	wake := make(chan struct{}, 1)
@@ -233,8 +243,8 @@ func speedWindowed(t *testing.T, relay time.Duration, slot bool, window int, run
 // even pace (video over QUIC), the client acking every second one. It
 // returns what arrived in KB a second and the one-way delay's median and
 // 90th percentile, after a second of warm-up.
-func speedPaced(t *testing.T, relay time.Duration, slot bool, kbps int, run time.Duration) (float64, time.Duration, time.Duration, [2]float64) {
-	exit, client, f := speedPair(t, relay, slot)
+func speedPaced(t *testing.T, relay time.Duration, slot, blocks bool, kbps int, run time.Duration) (float64, time.Duration, time.Duration, [2]float64) {
+	exit, client, f := speedPair(t, relay, slot, blocks)
 	const seg = 1400
 	interval := time.Duration(float64(time.Second) * seg / float64(kbps*1024))
 	var got atomic.Int64

@@ -131,6 +131,7 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 
 	m := manager.New(sess, nil, secret, context)
 	config := transport.DefaultConfig()
+	config.LookSeed = transport.LookSeed(secret, context)
 	keys := make(map[string]string)
 	types := make(map[string]string)
 	for _, spec := range specs {

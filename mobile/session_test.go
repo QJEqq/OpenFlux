@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/transport/manager"
 )
 
 const testSecret = "mobile session test secret"
@@ -143,5 +144,40 @@ func TestSessionSpecsNetwork(t *testing.T) {
 	}
 	if specs[0].Network != "cellular" || specs[1].Network != "wifi" {
 		t.Fatalf("networks %q %q", specs[0].Network, specs[1].Network)
+	}
+}
+
+// A board's guest is the same person at every start of the VPN: the name and
+// the browser come from the channel's key.
+func TestBoardsGuestComesFromTheKey(t *testing.T) {
+	const specs = `[{"name":"boards","type":"boards","priority":100,
+		"url":"https://boards.yandex.ru/whiteboard/?hash=0123456789abcdef0123456789abcdef"}]`
+	guest := func(secret string, exit bool) string {
+		t.Helper()
+		tr, _, err := buildSessionWith(specs, secret, exit, sessionOptions{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tr.Stop()
+		m, _ := tr.(*manager.Manager)
+		if !exit {
+			clientSession.mu.Lock()
+			m = clientSession.m
+			clientSession.mu.Unlock()
+		}
+		return m.Raw("boards").(interface{ GuestName() string }).GuestName()
+	}
+	others := map[string]bool{}
+	for _, exit := range []bool{false, true} {
+		first := guest(testSecret, exit)
+		if again := guest(testSecret, exit); again != first {
+			t.Errorf("exit %v: %s, after a restart %s", exit, first, again)
+		}
+		for _, secret := range []string{testSecret + " 2", testSecret + " 3", testSecret + " 4"} {
+			others[guest(secret, exit)] = true
+		}
+	}
+	if len(others) < 4 {
+		t.Errorf("the guests of three other channels: %v", others)
 	}
 }

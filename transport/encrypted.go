@@ -216,8 +216,8 @@ func (st *keyStore) key(i int) *contextKeys {
 }
 
 func (st *keyStore) derive(context string) (*contextKeys, error) {
-	salt := sha256.Sum256([]byte("OpenFlux encrypted transport v1\x00" + context))
-	master, err := masterKey(st.secret, context, salt[:])
+	salt := masterSalt(context)
+	master, err := masterKey(st.secret, context, salt)
 	if err != nil {
 		return nil, fmt.Errorf("derive encryption key: %w", err)
 	}
@@ -256,7 +256,7 @@ func (st *keyStore) derive(context string) (*contextKeys, error) {
 		utils.Debugf("[KEYDUMP] secretHex(first 32)=%s", hex.EncodeToString([]byte(st.secret)[:minInt(len(st.secret), 32)]))
 		utils.Debugf("[KEYDUMP] context=%q", context)
 		utils.Debugf("[KEYDUMP] contextSHA256=%s", utils.Sha256Hex([]byte(context)))
-		utils.Debugf("[KEYDUMP] salt=%s", hex.EncodeToString(salt[:]))
+		utils.Debugf("[KEYDUMP] salt=%s", hex.EncodeToString(salt))
 		utils.Debugf("[KEYDUMP] master=%s", hex.EncodeToString(master))
 		utils.Debugf("[KEYDUMP] client->exit=%s", hex.EncodeToString(clientToExit))
 		utils.Debugf("[KEYDUMP] exit->client=%s", hex.EncodeToString(exitToClient))
@@ -653,6 +653,28 @@ type masterEntry struct {
 	once   sync.Once
 	master []byte
 	err    error
+}
+
+// LookSeed is TransportConfig.LookSeed for a channel's secret and context, the
+// ones its encryption is derived from. It comes from the same master key: that
+// costs nothing here, and a guess at the secret checked against a carrier's
+// looks costs the guesser a scrypt, as one checked against a packet does. ""
+// without a secret.
+func LookSeed(secret, context string) string {
+	if utils.SecretChars(secret) < utils.MinSecretChars {
+		return ""
+	}
+	master, err := masterKey(secret, context, masterSalt(context))
+	if err != nil {
+		return ""
+	}
+	return hex.EncodeToString(deriveDirectionalKey(master, "carrier-look"))
+}
+
+// masterSalt is the scrypt salt of a context.
+func masterSalt(context string) []byte {
+	salt := sha256.Sum256([]byte("OpenFlux encrypted transport v1\x00" + context))
+	return salt[:]
 }
 
 func masterKey(secret, context string, salt []byte) ([]byte, error) {

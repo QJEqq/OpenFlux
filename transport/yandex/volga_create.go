@@ -14,6 +14,11 @@ import (
 	"time"
 )
 
+// volgaCreateUA is the browser a document is created under. It is what the
+// creation was found to work with, live; Disk's pages differ by browser.
+const volgaCreateUA = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
+	"(KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36"
+
 // CreateVolgaDoc makes a new editable Yandex document on the operator's Disk
 // and returns its editor URL (https://docs.yandex.ru/edit/d/<id>?source=docs),
 // shared "edit by link" — ready for the vyandex (volga) transport. It is the
@@ -142,7 +147,7 @@ func volgaTokens(ctx context.Context, client *http.Client) (sk, skExternal strin
 // volgaPage GETs an authed HTML page (its first 2 MiB; the tokens sit early).
 func volgaPage(ctx context.Context, client *http.Client, pageURL string) ([]byte, error) {
 	req, _ := http.NewRequestWithContext(ctx, "GET", pageURL, nil)
-	req.Header.Set("User-Agent", boardsUA)
+	req.Header.Set("User-Agent", volgaCreateUA)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	resp, err := client.Do(req)
 	if err != nil {
@@ -162,7 +167,7 @@ func volgaPage(ctx context.Context, client *http.Client, pageURL string) ([]byte
 func volgaCreate(ctx context.Context, client *http.Client, skExternal, name string) (string, error) {
 	q := url.Values{"sk": {skExternal}, "source": {"docs"}, "filename": {name}}
 	req, _ := http.NewRequestWithContext(ctx, "GET", "https://disk.yandex.ru/editnew/docx/disk?"+q.Encode(), nil)
-	req.Header.Set("User-Agent", boardsUA)
+	req.Header.Set("User-Agent", volgaCreateUA)
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
 	req.Header.Set("Referer", "https://docs.yandex.ru/docs")
 	resp, err := client.Do(req)
@@ -222,7 +227,7 @@ func volgaAPI(ctx context.Context, client *http.Client, sk, ep, method string, p
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("User-Agent", boardsUA)
+	req.Header.Set("User-Agent", volgaCreateUA)
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
 	req.Header.Set("Accept", "*/*")

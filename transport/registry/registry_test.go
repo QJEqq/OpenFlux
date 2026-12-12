@@ -103,6 +103,63 @@ func TestCupsonlineRoleFollowsTheOptions(t *testing.T) {
 	}
 }
 
+// The two sides of a board tell themselves from each other by name, so an
+// exit and a client never get the same one.
+func TestBoardsSidesGoByDifferentNames(t *testing.T) {
+	firstNames := func(exit bool) map[string]bool {
+		o := opts()
+		o.IsExit = exit
+		out := map[string]bool{}
+		for i := 0; i < 300; i++ {
+			tr, err := New("boards", "https://boards.yandex.ru/whiteboard/?hash=x", nil, o)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _, _ := strings.Cut(tr.(interface{ GuestName() string }).GuestName(), " ")
+			out[first] = true
+		}
+		return out
+	}
+	exits, clients := firstNames(true), firstNames(false)
+	if len(exits) < 10 || len(clients) < 10 {
+		t.Fatalf("%d first names for exits, %d for clients", len(exits), len(clients))
+	}
+	for n := range exits {
+		if clients[n] {
+			t.Fatalf("an exit and a client can both be %s", n)
+		}
+	}
+}
+
+// The channel's seed reaches a board's carrier: each side is the same guest at
+// every start.
+func TestBoardsLookComesFromTheSeed(t *testing.T) {
+	const board = "https://boards.yandex.ru/whiteboard/?hash=0123456789abcdef0123456789abcdef"
+	guest := func(seed string, exit bool) string {
+		o := opts()
+		o.Base.LookSeed, o.IsExit = seed, exit
+		tr, err := New("boards", board, nil, o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tr.(interface{ GuestName() string }).GuestName()
+	}
+	seen := map[string]bool{}
+	for i := 0; i < 50; i++ {
+		seed := fmt.Sprintf("seed %d", i)
+		for _, exit := range []bool{true, false} {
+			name := guest(seed, exit)
+			if again := guest(seed, exit); again != name {
+				t.Fatalf("seed %d, exit %v: %s, then %s", i, exit, name, again)
+			}
+			seen[name] = true
+		}
+	}
+	if len(seen) < 60 {
+		t.Fatalf("%d guests on the two sides of 50 channels", len(seen))
+	}
+}
+
 func TestDirectAddressesAndRoles(t *testing.T) {
 	// A client dials; an exit listens, falling back to the one address a
 	// profile keeps.

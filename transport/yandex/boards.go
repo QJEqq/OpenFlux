@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	mrand "math/rand"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -26,13 +27,12 @@ import (
 	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
+	"github.com/p1neappleXpress/OpenFlux/transport/viaproxy"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
 const (
-	boardsBase = "boards.yandex.ru"
-	boardsUA   = "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 " +
-		"(KHTML, like Gecko) Chrome/153.0.0.0 Mobile Safari/537.36"
+	boardsBase              = "boards.yandex.ru"
 	boardsSocketHostDefault = "socket33.boards.yandex.ru"
 
 	// Heartbeat. Сервер шлёт engine.io ping "2" (pingInterval=25000,
@@ -50,9 +50,33 @@ const (
 	// How long the server has to confirm a subscription.
 	boardsHandshakeWait = 15 * time.Second
 
-	// boardsPacketStyle is the style of the text objects that carry packets;
-	// a board's objects of any other style are not ours and are left alone.
+	// boardsPacketStyle is the style of the one-off text objects that carry
+	// packets (a new object a packet, dropped by its reader); a snapshot's
+	// objects of any other style are not swept on join.
 	boardsPacketStyle = "text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=1;"
+
+	// The permanent blocks (2026-12-12). A board that carried a tunnel was
+	// deleted ~30 minutes in, with its account, whatever the pace and from a
+	// mobile IP too: what gives the tunnel away is likely what it leaves on
+	// the board - thousands of invisible 1x1 objects with base64 appearing
+	// and vanishing a minute. So two sides of this build write each packet
+	// into the next of boardsSlots text blocks of their own, of an ordinary
+	// look, over and over (sendPacket), and the reader leaves them be: the
+	// board holds a few blocks that keep changing, as when people type.
+	//
+	// A side of an older build drops whatever it reads and only reads the
+	// text, so the blocks wait for proof that the other side knows them:
+	// boardsMark at the end of the style of every object a side of this
+	// build puts on the board. Its data property (boardsDataAttr) rides on
+	// every object too; once the other side's arrives, the board is known to
+	// keep it, and the packets go there, the text staying empty.
+	boardsSlots      = 8
+	boardsSlotStyle  = "text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=top;whiteSpace=wrap;rounded=0;fontSize=14;" + boardsMark
+	boardsSlotWidth  = 320
+	boardsSlotHeight = 200
+	boardsSlotGap    = 40
+	boardsMark       = "spacingLeft=4;"
+	boardsDataAttr   = "tooltip"
 
 	// Board cleanup. A packet object stays on the board until a participant
 	// drops it, and every participant that joins is sent the whole board
@@ -97,6 +121,48 @@ var (
 	boardsEventRate  = boardsEnvFloat("OPENFLUX_BOARDS_RATE", 25, 2, 100)
 	boardsEventBurst = boardsEnvFloat("OPENFLUX_BOARDS_BURST", 40, 4, 400)
 )
+
+// boardsProxy carries every connection to the board when
+// OPENFLUX_BOARDS_PROXY names a proxy (socks5://user:pass@host:port or
+// http://user:pass@host:port): the guest sign-in, the captcha and the socket,
+// so Yandex sees the proxy's address, a home or mobile one, instead of the
+// node's hosting address. nil dials directly. A bad value is ignored, and
+// the first carrier made says so; vars for tests.
+var boardsProxy, boardsProxyErr = boardsEnvProxy("OPENFLUX_BOARDS_PROXY")
+
+func boardsEnvProxy(name string) (*url.URL, error) {
+	v := os.Getenv(name)
+	if strings.TrimSpace(v) == "" {
+		return nil, nil
+	}
+	return viaproxy.Parse(v)
+}
+
+// boardsDialer is how a carrier bound to bind reaches the board: through
+// boardsProxy when one is set (the proxy itself dialed IPv4 first on bind),
+// else IPv4 first on bind.
+func boardsDialer(bind string) func(context.Context, string, string) (net.Conn, error) {
+	direct := dialIPv4FirstOn(bind)
+	if boardsProxy == nil {
+		return direct
+	}
+	d, err := viaproxy.Dialer(boardsProxy, direct)
+	if err != nil { // Parse took the scheme, so Dialer does too
+		return func(context.Context, string, string) (net.Conn, error) { return nil, err }
+	}
+	return d
+}
+
+// boardsHTTPTransport is carrierTransport(bind) dialing through boardsDialer.
+// With boardsProxy set it is the only proxy: none from the environment on top.
+func boardsHTTPTransport(bind string) *http.Transport {
+	rt := carrierTransport(bind)
+	if boardsProxy != nil {
+		rt.Proxy = nil
+		rt.DialContext = boardsDialer(bind)
+	}
+	return rt
+}
 
 // boardsDropTick is how often a socket drops what it received. A drop is an
 // event of the same budget as a packet, so received objects wait for a tick
@@ -428,6 +494,28 @@ type BoardsTransport struct {
 	ownMu sync.Mutex
 	own   map[string]time.Time
 
+	// This side's permanent blocks (see boardsSlots and newBoardsSlots).
+	// peerSlots: the other side's mark came, so it reads them; peerData: its
+	// data property came too, so the packets go there. They outlive a socket,
+	// as the other side does. slotLines counts the log lines about it all,
+	// slotsSeen: one of them told what the first join found on the board.
+	slotMu    sync.Mutex
+	slots     boardsSlotSet
+	peerSlots atomic.Bool
+	peerData  atomic.Bool
+	slotLines atomic.Int32
+	slotsSeen atomic.Bool
+
+	// look is the guest this side comes to the board as, for as long as the
+	// carrier lives (see newBoardsLook); the side comes from SetExit.
+	look     boardsLook
+	lookSeed string
+	lookSaid bool // in the log
+
+	// oldBuild makes the carrier act as a build before the permanent blocks:
+	// no mark on its objects, and it drops whatever it reads (tests).
+	oldBuild bool
+
 	// The package knobs, as they were when the carrier was made.
 	ownTTL                time.Duration
 	reauthAfter           int
@@ -477,6 +565,15 @@ func (t *BoardsTransport) trackOwn(hash string, now time.Time) {
 	}
 }
 
+// isOwn tells whether an object is one this carrier put on the board and
+// still knows: a one-off nobody has dropped yet, or a permanent block.
+func (t *BoardsTransport) isOwn(hash string) bool {
+	t.ownMu.Lock()
+	_, ok := t.own[hash]
+	t.ownMu.Unlock()
+	return ok || t.isSlot(hash)
+}
+
 // forgetOwn is told the objects someone dropped.
 func (t *BoardsTransport) forgetOwn(hashes []string) {
 	t.ownMu.Lock()
@@ -524,9 +621,16 @@ func NewBoardsTransport(rawURL string, config transport.TransportConfig) *Boards
 		}},
 	}
 	t.auth = t.authorize
+	t.lookSeed = config.LookSeed
+	t.SetExit(false)
 	boardsEnvIgnoredLog.Do(func() {
 		for _, knob := range boardsEnvIgnored {
 			utils.Infof("[BOARDS] ignoring %s: keeping %.0f events a second, burst %.0f", knob, boardsEventRate, boardsEventBurst)
+		}
+		if boardsProxyErr != nil {
+			utils.Infof("[BOARDS] ignoring OPENFLUX_BOARDS_PROXY (%v): the board is reached directly", boardsProxyErr)
+		} else if boardsProxy != nil {
+			utils.Infof("[BOARDS] the board is reached through the proxy %s", viaproxy.Redacted(boardsProxy))
 		}
 	})
 	return t
@@ -646,8 +750,11 @@ func (t *BoardsTransport) Start() error {
 		return fmt.Errorf("boards: no hash in URL %q", t.url)
 	}
 
-	name := randomGuestName()
-	info, err := t.signIn(hash, name)
+	if !t.lookSaid {
+		t.lookSaid = true
+		utils.Infof("[BOARDS] joining the board as %s (%s)", t.look.name, t.look.browser)
+	}
+	info, err := t.signIn(hash, t.look.name)
 	if err != nil {
 		return fmt.Errorf("boards auth: %w", err)
 	}
@@ -728,9 +835,7 @@ var errCaptchaRequired = fmt.Errorf("captcha required")
 // возвращает errCaptchaRequired.
 func (t *BoardsTransport) getAllowCaptcha(client *http.Client, u, hash string) error {
 	req, _ := http.NewRequest("GET", u, nil)
-	req.Header.Set("User-Agent", boardsUA)
-	req.Header.Set("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
-	req.Header.Set("Accept-Language", "en-US,en;q=0.9")
+	t.look.browser.openPage(req.Header)
 	req.Header.Set("Referer", "https://"+boardsBase+"/guest/?hash="+hash)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -751,7 +856,7 @@ func (t *BoardsTransport) getAllowCaptcha(client *http.Client, u, hash string) e
 
 func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 	jar := t.jar()
-	var rt http.RoundTripper = carrierTransport(t.network())
+	var rt http.RoundTripper = boardsHTTPTransport(t.network())
 	if boardsAPITransport != nil {
 		rt = boardsAPITransport
 	}
@@ -770,15 +875,21 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 	if err := t.getAllowCaptcha(client, docURL, hash); err != nil {
 		if err == errCaptchaRequired {
 			utils.Debugf("[BOARDS] captcha required, solving...")
-			if _, cerr := solveCaptcha(docURL, jar, boardsUA); cerr != nil {
+			if _, cerr := solveCaptcha(docURL, jar, t.look.browser.userAgent()); cerr != nil {
 				return boardsInfo{}, fmt.Errorf("captcha solve: %w", cerr)
 			}
 			utils.Debugf("[BOARDS] captcha solved, re-fetching whiteboard")
 
 			// После капчи повторяем GET /whiteboard — сервер выдаёт
 			// свежие cookies, нужные для последующих /api запросов.
-			if err := t.getAllowCaptcha(client, docURL, hash); err != nil && err != errCaptchaRequired {
+			err := t.getAllowCaptcha(client, docURL, hash)
+			if err != nil && err != errCaptchaRequired {
 				return boardsInfo{}, fmt.Errorf("GET whiteboard (post-captcha): %w", err)
+			}
+			if err == nil {
+				utils.Infof("[BOARDS] the board asked for a captcha and took the answer")
+			} else {
+				utils.Infof("[BOARDS] the board asks for a captcha again after the answer: signing in without it")
 			}
 		} else {
 			return boardsInfo{}, err
@@ -837,26 +948,21 @@ func (t *BoardsTransport) authorize(hash, name string) (boardsInfo, error) {
 // apiRequest builds a POST /api call: the action and its content (JSON,
 // base64-encoded) in a JSON body. The API used to take a form and now
 // answers 415 "Request body must use a JSON Content-Type" to one.
-func apiRequest(hash, action string, content interface{}) *http.Request {
-	raw, _ := json.Marshal(content)
+func apiRequest(b boardsBrowser, hash, action string, content interface{}) *http.Request {
 	body, _ := json.Marshal(map[string]string{
 		"action":  action,
-		"content": base64.StdEncoding.EncodeToString(raw),
+		"content": base64.StdEncoding.EncodeToString(asciiJSON(content)),
 	})
 	req, _ := http.NewRequest("POST", "https://"+boardsBase+"/api", bytes.NewReader(body))
-	req.Header.Set("User-Agent", boardsUA)
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Requested-With", "XMLHttpRequest")
-	req.Header.Set("Accept", "application/json, text/javascript, */*; q=0.01")
+	b.callAPI(req.Header)
 	req.Header.Set("Referer", "https://"+boardsBase+"/guest/?hash="+hash)
-	req.Header.Set("Origin", "https://"+boardsBase)
 	return req
 }
 
 // postAPIBody makes an API call and returns what an HTTP 200 answer said (up
 // to 64 KB): the API reports some failures in the body of a 200.
 func (t *BoardsTransport) postAPIBody(client *http.Client, hash, action string, content interface{}) ([]byte, error) {
-	resp, err := client.Do(apiRequest(hash, action, content))
+	resp, err := client.Do(apiRequest(t.look.browser, hash, action, content))
 	if err != nil {
 		return nil, err
 	}
@@ -915,7 +1021,7 @@ func parseBoardsError(raw []byte) *boardsError {
 }
 
 func (t *BoardsTransport) getWhiteboardInfo(client *http.Client, hash string) (map[string]string, error) {
-	resp, err := client.Do(apiRequest(hash, "get-whiteboard-info", map[string]string{"hash": hash}))
+	resp, err := client.Do(apiRequest(t.look.browser, hash, "get-whiteboard-info", map[string]string{"hash": hash}))
 	if err != nil {
 		return nil, err
 	}
@@ -985,14 +1091,6 @@ func extractBoardsHash(rawURL string) string {
 	return u.Query().Get("hash")
 }
 
-func randomGuestName() string {
-	var b [3]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("guest_%06x", time.Now().UnixNano()&0xffffff)
-	}
-	return "guest_" + hex.EncodeToString(b[:])
-}
-
 func randomHex(n int) string {
 	buf := make([]byte, n/2)
 	if _, err := rand.Read(buf); err != nil {
@@ -1019,7 +1117,7 @@ func (t *BoardsTransport) connectLoop(info boardsInfo) {
 			if !t.sleep(wait) {
 				return
 			}
-			signed, err := t.signIn(info.hash, randomGuestName())
+			signed, err := t.signIn(info.hash, t.look.name)
 			if err != nil {
 				continue // signIn set the next look
 			}
@@ -1060,7 +1158,7 @@ func (t *BoardsTransport) connectLoop(info boardsInfo) {
 			// The guest token or the socket server the sign-in named may be
 			// what fails: sign in again rather than retry them forever.
 			short = 0
-			if signed, err := t.signIn(info.hash, randomGuestName()); err != nil {
+			if signed, err := t.signIn(info.hash, t.look.name); err != nil {
 				if isBoardsGone(err) {
 					continue // the top of the loop waits for the next look
 				}
@@ -1120,9 +1218,7 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 	wsURL := fmt.Sprintf("wss://%s/socket.io/?EIO=4&transport=websocket", info.wsHost)
 
 	header := http.Header{}
-	header.Set("User-Agent", boardsUA)
-	header.Set("Origin", "https://"+boardsBase)
-	header.Set("Accept-Language", "en-US,en;q=0.9")
+	t.look.browser.openSocket(header)
 
 	var cookieParts []string
 	for _, c := range info.cookies {
@@ -1135,7 +1231,7 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 
 	dialer := websocket.Dialer{
 		HandshakeTimeout: 15 * time.Second,
-		NetDialContext:   dialIPv4FirstOn(t.network()),
+		NetDialContext:   boardsDialer(t.network()),
 		TLSClientConfig:  t.wsTLS,
 	}
 	utils.Debugf("[BOARDS] dial %s", wsURL)
@@ -1349,6 +1445,7 @@ type boardsSnapshot struct {
 	}
 	objects int      // objects on the board
 	stale   []string // hashes of the packet objects among them
+	blocks  []string // hashes of the permanent blocks among them, either side's
 	size    int64    // bytes of the snapshot
 }
 
@@ -1399,8 +1496,12 @@ func parseBoardsSnapshot(r io.Reader) (*boardsSnapshot, error) {
 					return snap, err
 				}
 				snap.objects++
-				if o.Hash != "" && strings.HasPrefix(o.Attributes.Style, boardsPacketStyle) {
+				switch {
+				case o.Hash == "":
+				case strings.HasPrefix(o.Attributes.Style, boardsPacketStyle):
 					snap.stale = append(snap.stale, o.Hash)
+				case o.Attributes.Style == boardsSlotStyle:
+					snap.blocks = append(snap.blocks, o.Hash)
 				}
 			}
 			if _, err := dec.Token(); err != nil { // ]
@@ -1454,8 +1555,17 @@ func (t *BoardsTransport) handleSnapshot(sess *boardsSession, snap *boardsSnapsh
 		}
 	}
 	sess.joined.Store(true)
-	utils.Debugf("[BOARDS] join snapshot: %d bytes, %d objects, %d of them packets left on the board",
-		snap.size, snap.objects, len(snap.stale))
+	utils.Debugf("[BOARDS] join snapshot: %d bytes, %d objects, %d of them packets left on the board, %d permanent blocks",
+		snap.size, snap.objects, len(snap.stale), len(snap.blocks))
+	if len(snap.blocks) > 0 && t.slotsSeen.CompareAndSwap(false, true) {
+		ours := 0
+		for _, h := range snap.blocks {
+			if t.isSlot(h) {
+				ours++
+			}
+		}
+		t.slotLog("[BOARDS] the board holds %d permanent blocks, %d of them ours from before", len(snap.blocks), ours)
+	}
 	if len(snap.stale) > 0 {
 		if len(snap.stale) >= 1000 {
 			utils.Infof("[BOARDS] the board held %d packets nobody dropped (a join snapshot of %.1f MB): clearing them",
@@ -1499,25 +1609,7 @@ func (t *BoardsTransport) sendSubscribe(sess *boardsSession, participant string)
 				"participantCaptionName": sess.Info.name,
 			},
 			"intermediate": "",
-			"device": map[string]interface{}{
-				"screen":              "674 x 619",
-				"screen_width":        674,
-				"screen_height":       619,
-				"browser":             "Chrome",
-				"browserVersion":      "153.0.0.0",
-				"browserMajorVersion": 153,
-				"mobile":              true,
-				"os":                  "Android",
-				"osVersion":           "15",
-				"osMajorVersion":      15,
-				"cookies":             true,
-				"flashVersion":        "no check",
-				"agent":               "Chrome",
-				"appVersion":          boardsUA,
-				"userAgent":           boardsUA,
-				"appName":             "Netscape",
-				"platform":            "MacIntel",
-			},
+			"device":       t.look.browser.device(),
 		},
 	}
 	return sess.writeEventObj("dashboard", map[string]interface{}{
@@ -1542,8 +1634,8 @@ func (t *BoardsTransport) writerLoop(sess *boardsSession) {
 		case <-sess.closed:
 			return
 		case pkt := <-queue:
-			if err := t.sendNotifyPosition(sess, pkt); err != nil {
-				utils.Debugf("[BOARDS] notify-position: %v", err)
+			if err := t.sendPacket(sess, pkt); err != nil {
+				utils.Debugf("[BOARDS] send: %v", err)
 			} else {
 				t.RecordSend(len(pkt))
 			}
@@ -1551,19 +1643,119 @@ func (t *BoardsTransport) writerLoop(sess *boardsSession) {
 	}
 }
 
-// sendNotifyPosition отправляет modify-objects с текстовым объектом.
-// Payload передаём в _attributes_.value как base64. Сервер broadcast'ит
-// это как server-modify-objects, который peer'ы обрабатывают.
-func (t *BoardsTransport) sendNotifyPosition(sess *boardsSession, pkt []byte) error {
-	// Уникальный ID объекта и случайные координаты.
-	id := randomHex(32)
-	obj := buildModifyObjects(base64.StdEncoding.EncodeToString(pkt), id,
-		mrand.Intn(2000), mrand.Intn(1200), *sess.creatorHash.Load(), *sess.participant.Load())
-	if err := sess.writeEventObj("dashboard", obj); err != nil {
-		return err
+// sendPacket puts one packet on the board as a modify-objects event, which
+// the server hands every participant as server-modify-objects. Until the
+// other side's mark has come, the packet is a new one-off object, base64 in
+// its text, that the reader drops (and, past boardsOwnTTL, we do); it bears
+// our mark and data property, so a side of this build learns we know the
+// permanent blocks. After, the packet rewrites the next of our blocks, in
+// the text or, once the board is known to keep it, in the data property.
+func (t *BoardsTransport) sendPacket(sess *boardsSession, pkt []byte) error {
+	b64 := base64.StdEncoding.EncodeToString(pkt)
+	creator, part := *sess.creatorHash.Load(), *sess.participant.Load()
+	if t.oldBuild || !t.peerSlots.Load() {
+		o := boardsObject{id: randomHex(32), text: b64, style: boardsPacketStyle,
+			x: mrand.Intn(2000), y: mrand.Intn(1200), w: 1, h: 1}
+		if !t.oldBuild {
+			o.style += boardsMark
+			o.data = randomHex(6)
+		}
+		t.trackOwn(o.id, time.Now()) // before its echo can come (isOwn)
+		return sess.writeEventObj("dashboard", buildObjectEvent(o, creator, part))
 	}
-	t.trackOwn(id, time.Now())
-	return nil
+	o := t.nextSlot()
+	o.text, o.data = b64, randomHex(6)
+	if t.peerData.Load() {
+		o.text, o.data = "", b64
+	}
+	return sess.writeEventObj("dashboard", buildObjectEvent(o, creator, part))
+}
+
+// nextSlot is the permanent block the next packet goes into, round this
+// side's blocks, with its look and place.
+func (t *BoardsTransport) nextSlot() boardsObject {
+	t.slotMu.Lock()
+	defer t.slotMu.Unlock()
+	i := t.slots.next
+	t.slots.next = (i + 1) % len(t.slots.ids)
+	return boardsObject{id: t.slots.ids[i], style: boardsSlotStyle,
+		x: t.slots.x + (i%4)*(boardsSlotWidth+boardsSlotGap),
+		y: t.slots.y + (i/4)*(boardsSlotHeight+boardsSlotGap),
+		w: boardsSlotWidth, h: boardsSlotHeight}
+}
+
+// isSlot tells whether an object is one of this side's permanent blocks.
+func (t *BoardsTransport) isSlot(hash string) bool {
+	t.slotMu.Lock()
+	defer t.slotMu.Unlock()
+	return t.slots.has(hash)
+}
+
+// slotLog writes a log line about the permanent blocks. Two devices on one
+// key, one of an older build, may turn them on and off for as long as both
+// run: past the first 20 lines the rest are for a debug log.
+func (t *BoardsTransport) slotLog(format string, args ...interface{}) {
+	if t.slotLines.Add(1) <= 20 {
+		utils.Infof(format, args...)
+		return
+	}
+	utils.Debugf(format, args...)
+}
+
+// slotsDropped is told the objects someone dropped. Only a side that does
+// not know the permanent blocks drops one of ours (an older build drops
+// whatever it reads), so the packets go back to new objects until a mark
+// comes again, and the blocks get new ids: a dropped one is not written to
+// again.
+func (t *BoardsTransport) slotsDropped(hashes []string) {
+	hit := false
+	for _, h := range hashes {
+		if t.isSlot(h) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
+	t.slotMu.Lock()
+	t.slots = t.slots.another()
+	t.slotMu.Unlock()
+	t.peerData.Store(false)
+	if t.peerSlots.Swap(false) {
+		t.slotLog("[BOARDS] the other side dropped one of our permanent blocks, so it does not know them: a new object a packet again")
+	}
+}
+
+// peerPlain is told that a packet came in an object without our mark: whoever
+// is on the other side now is of an older build - an app not updated yet, on a
+// key a newer one used before it, or a node put back to an older core. It
+// looks for packets in the text alone, so it neither reads our blocks nor
+// drops them, and nothing else would tell: the packets go back to new objects
+// until a mark comes again.
+func (t *BoardsTransport) peerPlain() {
+	t.peerData.Store(false)
+	if t.peerSlots.Swap(false) {
+		t.slotLog("[BOARDS] the other side is of an older build now and does not read permanent blocks: a new object a packet again")
+	}
+}
+
+// peerMarked is told what the other side's objects bore: its mark, and its
+// data property. The first mark turns the permanent blocks on.
+func (t *BoardsTransport) peerMarked(mark, data bool) {
+	if !mark || t.oldBuild {
+		return
+	}
+	if data {
+		t.peerData.Store(true)
+	}
+	if t.peerSlots.CompareAndSwap(false, true) {
+		where := "text"
+		if t.peerData.Load() {
+			where = "data property (the text stays empty)"
+		}
+		t.slotLog("[BOARDS] the other side knows permanent blocks: our packets now rewrite %d blocks of ours instead of new objects, in their %s", boardsSlots, where)
+	}
 }
 
 // WaitSendSlot implements transport.SendPacer: it returns once the socket's
@@ -1679,45 +1871,65 @@ func buildDropObjects(hashes []string, participant string) map[string]interface{
 	}
 }
 
-// buildModifyObjects is the modify-objects event carrying one packet as a
-// text object whose value is the base64 payload. Pure, and exported through
-// BoardsModifyObjects so the JS port can be compared with it byte for byte.
-func buildModifyObjects(b64, objID string, x, y int, creator, participant string) map[string]interface{} {
+// boardsObject is one text object of ours: its id (the server's hash for
+// it too), its text, its data property (none if empty), its style, and its
+// place and size.
+type boardsObject struct {
+	id, text, data, style string
+	x, y, w, h            int
+}
+
+// buildObjectEvent is the modify-objects event that puts the object on the
+// board, or rewrites it if its id is there already.
+func buildObjectEvent(o boardsObject, creator, participant string) map[string]interface{} {
+	attrs := map[string]interface{}{
+		"id":          o.id,
+		"value":       o.text,
+		"style":       o.style,
+		"vertex":      "1",
+		"type":        "textbox",
+		"creatorHash": creator,
+		"parent":      "DASHBOARD",
+		"index":       "1",
+	}
+	if o.data != "" {
+		attrs[boardsDataAttr] = o.data
+	}
 	return map[string]interface{}{
 		"action": "modify-objects",
 		"data": map[string]interface{}{
 			"objects": []map[string]interface{}{
 				{
-					"_attributes_": map[string]interface{}{
-						"id":          objID,
-						"value":       b64, // payload как base64
-						"style":       "text;html=1;strokeColor=none;fillColor=none;align=left;verticalAlign=middle;whiteSpace=wrap;rounded=0;fontSize=1;",
-						"vertex":      "1",
-						"type":        "textbox",
-						"creatorHash": creator,
-						"parent":      "DASHBOARD",
-						"index":       "1",
-					},
+					"_attributes_": attrs,
 					"mxGeometry": []map[string]interface{}{
 						{
 							"_attributes_": map[string]interface{}{
-								"x":      fmt.Sprintf("%d", x),
-								"y":      fmt.Sprintf("%d", y),
-								"width":  "1",
-								"height": "1",
+								"x":      fmt.Sprintf("%d", o.x),
+								"y":      fmt.Sprintf("%d", o.y),
+								"width":  fmt.Sprintf("%d", o.w),
+								"height": fmt.Sprintf("%d", o.h),
 								"as":     "geometry",
 							},
 						},
 					},
-					"hash": objID,
+					"hash": o.id,
 				},
 			},
 			"valueChanges": map[string]bool{
-				objID: true,
+				o.id: true,
 			},
 		},
 		"participant": participant,
 	}
+}
+
+// buildModifyObjects is the modify-objects event carrying one packet as a
+// one-off text object whose value is the base64 payload, as a side of an
+// older build sends it (without our mark). Pure, and exported through
+// BoardsModifyObjects so the JS port can be compared with it byte for byte.
+func buildModifyObjects(b64, objID string, x, y int, creator, participant string) map[string]interface{} {
+	return buildObjectEvent(boardsObject{id: objID, text: b64, style: boardsPacketStyle, x: x, y: y, w: 1, h: 1},
+		creator, participant)
 }
 
 // BoardsModifyObjects is the JSON of the dashboard event buildModifyObjects
@@ -1817,8 +2029,11 @@ func (t *BoardsTransport) handleMessage(sess *boardsSession, raw []byte) {
 		t.handleServerModifyObjects(sess, envelope.Data, envelope.Action)
 	case "server-drop-objects", "drop-objects":
 		// Someone (the peer, or we) dropped objects: ours among them need
-		// no dropping by us.
-		t.forgetOwn(droppedHashes(envelope.Data))
+		// no dropping by us, and a permanent block of ours among them means
+		// the other side does not know the blocks.
+		dropped := droppedHashes(envelope.Data)
+		t.forgetOwn(dropped)
+		t.slotsDropped(dropped)
 	case "participant-disconnected", "participant-rights-snapshot-supported", "in", "heartbeat":
 	default:
 		if utils.Throttled("boards.event."+envelope.Action, time.Hour) {
@@ -1896,17 +2111,28 @@ func (t *BoardsTransport) handleParticipantConnected(sess *boardsSession, raw js
 		sess.Info.session = d.Participant.Session
 	}
 
-	if d.Participant.Name == sess.Info.name && d.Participant.Hash != "" {
+	// Our own arrival: the server has us on the dashboard. One of our name
+	// after that is somebody else - another device with the same key has the
+	// same name (newBoardsLook).
+	if d.Participant.Name == sess.Info.name && d.Participant.Hash != "" && !sess.joined.Load() {
 		h := d.Participant.Hash
 		sess.creatorHash.Store(&h)
 		utils.Debugf("[BOARDS] creatorHash from participant-connected: %s", shortStr(h, 8))
-		// Our own arrival: the server has us on the dashboard.
 		sess.joined.Store(true)
 	}
 }
 
 func (t *BoardsTransport) handleServerModifyObjects(sess *boardsSession, raw json.RawMessage, action string) {
-	payloads, toDelete := ModifyObjectsPayloads(raw, *sess.participant.Load(), sess.Info.userHash, sess.Info.name)
+	own := t.isOwn
+	if t.oldBuild {
+		own = nil
+	}
+	r := readPacketObjects(raw, *sess.participant.Load(), sess.Info.userHash, sess.Info.name, own, !t.oldBuild)
+	payloads, toDelete := r.payloads, r.toDelete
+	t.peerMarked(r.mark, r.data)
+	if r.plain {
+		t.peerPlain()
+	}
 
 	for _, decoded := range payloads {
 		utils.Debugf("[BOARDS<-] %s pktlen=%d", action, len(decoded))
@@ -1927,11 +2153,37 @@ func (t *BoardsTransport) handleServerModifyObjects(sess *boardsSession, raw jso
 	}
 }
 
-// ModifyObjectsPayloads reads a (server-)modify-objects event: the packets
-// carried by objects that are not our own echo (decoded, in order), and the
-// drop-objects entries that delete exactly those objects from the board.
-// Pure, and exported so the JS port can be compared with it.
+// ModifyObjectsPayloads reads a (server-)modify-objects event as a side of
+// an older build does: the packets carried by objects that are not our own
+// echo (decoded, in order), and the drop-objects entries that delete exactly
+// those objects from the board. Pure, and exported so the JS port can be
+// compared with it.
 func ModifyObjectsPayloads(raw json.RawMessage, myPart, myUser, myName string) (payloads [][]byte, toDelete []map[string]interface{}) {
+	r := readPacketObjects(raw, myPart, myUser, myName, nil, false)
+	return r.payloads, r.toDelete
+}
+
+// boardsRead is what one (server-)modify-objects event brought: the packets
+// in the other side's objects (decoded, in order), the drop-objects entries
+// for the one-off objects among them, and whether one of them bore the
+// other side's mark (mark) and its data property (data), or a packet came
+// without the mark (plain).
+type boardsRead struct {
+	payloads          [][]byte
+	toDelete          []map[string]interface{}
+	mark, data, plain bool
+}
+
+// readPacketObjects reads a (server-)modify-objects event. A packet is the
+// base64 in an object's text or, when the text is empty, in its data
+// property. With blocks (this build) the other side's permanent blocks (its
+// mark on a style other than a one-off object's) stay on the board; without,
+// as a side of an older build, the text alone is read and every object read
+// is to be dropped. Our own echo is told by who made the object (myPart,
+// myUser), by the name the event bears, and by the object itself: own (nil:
+// not asked) knows the ids we gave ours, so an echo is one even on a board
+// that tells our name differently.
+func readPacketObjects(raw json.RawMessage, myPart, myUser, myName string, own func(hash string) bool, blocks bool) (r boardsRead) {
 	var d struct {
 		Dashboard string `json:"dashboard"`
 		Name      string `json:"name"`
@@ -1943,11 +2195,15 @@ func ModifyObjectsPayloads(raw json.RawMessage, myPart, myUser, myName string) (
 		} `json:"objects"`
 	}
 	if err := json.Unmarshal(raw, &d); err != nil {
-		return nil, nil
+		return r
 	}
 	for _, o := range d.Objects {
 		val, _ := o.Attributes["value"].(string)
-		if val == "" {
+		data, _ := o.Attributes[boardsDataAttr].(string)
+		if !blocks {
+			data = ""
+		}
+		if val == "" && data == "" {
 			continue
 		}
 		creator, _ := o.Attributes["creatorHash"].(string)
@@ -1958,21 +2214,37 @@ func ModifyObjectsPayloads(raw json.RawMessage, myPart, myUser, myName string) (
 		if d.Name != "" && d.Name == myName {
 			continue // own echo
 		}
+		if own != nil && own(o.Hash) {
+			continue // own echo
+		}
 
-		decoded, err := base64.StdEncoding.DecodeString(val)
+		style, _ := o.Attributes["style"].(string)
+		marked := strings.Contains(style, boardsMark)
+		if marked {
+			r.mark = true
+			r.data = r.data || data != ""
+		}
+		packet := val
+		if packet == "" {
+			packet = data
+		}
+		decoded, err := base64.StdEncoding.DecodeString(packet)
 		if err != nil || len(decoded) == 0 {
 			continue
 		}
-		payloads = append(payloads, decoded)
+		r.payloads = append(r.payloads, decoded)
+		r.plain = r.plain || !marked
 
-		// Собираем объект для удаления
-		toDelete = append(toDelete, map[string]interface{}{
+		if blocks && marked && !strings.HasPrefix(style, boardsPacketStyle) {
+			continue // the other side's permanent block: it stays, to be rewritten
+		}
+		r.toDelete = append(r.toDelete, map[string]interface{}{
 			"_attributes_": o.Attributes,
 			"mxGeometry":   o.Geometry,
 			"hash":         o.Hash,
 		})
 	}
-	return payloads, toDelete
+	return r
 }
 
 // jar returns the transport's shared cookie jar (never nil).
