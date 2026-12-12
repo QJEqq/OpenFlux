@@ -260,6 +260,9 @@ func (m *Manager) Stop() error {
 	for _, e := range m.entries {
 		entries = append(entries, e)
 	}
+	// A carrier stopped in the middle of its sign-in may still find that it
+	// needs a check: nobody is to be asked to pass it for a channel that is over.
+	m.promptNotifier, m.remoteAuth = nil, nil
 	m.mu.Unlock()
 
 	err := m.session.Stop()

@@ -48,6 +48,11 @@ type packetClient struct {
 	arrived chan struct{}
 	tun     *tunnel.TCPTunnel
 	socks   *socks5.SOCKS5Server
+	// starting is the StartSocks* still at work, nil otherwise; see start.go.
+	starting *pendingStart
+	// startMu has a new start wait for the cancelled one before it to have
+	// cleared up after itself.
+	startMu sync.Mutex
 }
 
 // lowMemory selects the phone resource profile for the carriers of the
@@ -243,6 +248,7 @@ func Stop() {
 	trans := client.transport
 	tun := client.tun
 	srv := client.socks
+	client.cancelStartLocked()
 	client.running = false
 	client.transport = nil
 	client.tun = nil
@@ -261,7 +267,7 @@ func Stop() {
 		tun.Close()
 	}
 	if trans != nil {
-		_ = trans.Stop()
+		stopWithin(trans, stopWait)
 	}
 }
 

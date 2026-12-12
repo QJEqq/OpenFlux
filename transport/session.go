@@ -433,21 +433,31 @@ func (s *Session) Start() error {
 		role, timeout, shortID(local), order, classic)
 
 	for _, link := range links {
-		if err := s.startLink(link); err != nil {
+		err := s.startLink(link)
+		// Stop may come while the carriers are starting, one after another, each
+		// with its own sign-in: the rest must not start for a session that is over.
+		if s.isStopped() {
+			return errors.New("session: stopped")
+		}
+		if err != nil {
 			utils.Infof("[SESSION] carrier %q failed to start: %v; retrying in the background", link.name, err)
 			s.superviseLink(link)
 		} else {
 			utils.Debugf("[SESSION] transport %q started (priority=%d)", link.name, link.priority)
 		}
 	}
-	s.wg.Add(1)
+	if !s.addWorker() {
+		return errors.New("session: stopped")
+	}
 	go s.keepaliveLoop()
 	if exit {
 		utils.Debugf("[SESSION] exit: Start returning, waiting for a client")
 		return nil
 	}
 
-	s.wg.Add(1)
+	if !s.addWorker() {
+		return errors.New("session: stopped")
+	}
 	go s.helloLoop()
 
 	if classic == ClassicFallback {
@@ -472,6 +482,9 @@ func (s *Session) Start() error {
 
 	utils.Debugf("[SESSION] client: waiting for handshake (timeout=%v)", timeout)
 	if err := s.waitReady(timeout); err != nil {
+		if s.isStopped() {
+			return errors.New("session: stopped")
+		}
 		utils.Debugf("[SESSION] handshake FAILED after %v: %v", timeout, err)
 		s.dumpDiagnostics("handshake-failure")
 		_ = s.Stop()
@@ -586,8 +599,30 @@ func (s *Session) startLink(link *transportLink) error {
 	return nil
 }
 
-func (s *Session) superviseLink(link *transportLink) {
+// isStopped tells whether Stop has been called.
+func (s *Session) isStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stopped
+}
+
+// addWorker counts one more goroutine of the session for Stop to wait for, or
+// returns false once the session is stopped: with Stop allowed to come while
+// Start is at work, a count added under its Wait would be a race.
+func (s *Session) addWorker() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.stopped {
+		return false
+	}
 	s.wg.Add(1)
+	return true
+}
+
+func (s *Session) superviseLink(link *transportLink) {
+	if !s.addWorker() {
+		return
+	}
 	go func() {
 		defer s.wg.Done()
 		delay := s.restartMin
@@ -785,9 +820,17 @@ func (s *Session) Stop() error {
 			links = append(links, l)
 		}
 		s.mu.Unlock()
+		// Side by side: a carrier in the middle of its sign-in is stopped only
+		// once that is over, and the others must not stay on the air until then.
+		var stopping sync.WaitGroup
 		for _, l := range links {
-			l.stop()
+			stopping.Add(1)
+			go func() {
+				defer stopping.Done()
+				l.stop()
+			}()
 		}
+		stopping.Wait()
 	})
 	s.wg.Wait()
 	return nil

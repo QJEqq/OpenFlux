@@ -1,6 +1,7 @@
 package mobile
 
 import (
+	"errors"
 	"fmt"
 
 	"github.com/p1neappleXpress/OpenFlux/socks5"
@@ -48,24 +49,27 @@ func StartSocksLinkAuth(link, socksAddr, username, password string) string {
 	})
 }
 
+// A start gives up as soon as CancelStart or Stop is called, whatever it is
+// waiting for; see start.go.
 func startSocks(socksAddr, username, password string, build func() (transport.Transport, error)) string {
-	client.mu.Lock()
-	if client.running {
-		client.mu.Unlock()
+	start := client.beginStart()
+	if start == nil {
 		return ""
 	}
-	client.running = true
-	client.logs = nil
-	client.mu.Unlock()
+	client.startMu.Lock()
+	defer client.startMu.Unlock()
+	if start.isCancelled() {
+		return errStartCancelled.Error() // nothing has been set up yet, nothing to clear
+	}
 
 	utils.SetLevel(int(debugLevel.Load()))
 	utils.SetLogSink(appendLog)
 
 	fail := func(err error) string {
-		appendLog(fmt.Sprintf("[ERROR] Ошибка запуска: %v", err))
-		client.mu.Lock()
-		client.running = false
-		client.mu.Unlock()
+		if !errors.Is(err, errStartCancelled) {
+			appendLog(fmt.Sprintf("[ERROR] Ошибка запуска: %v", err))
+		}
+		client.failStart(start)
 		detachPrompt() // 0.17 переименовал captcha → prompt (коммит 1fd2f23)
 		setAuthProxy(nil)
 		return err.Error()
@@ -77,12 +81,19 @@ func startSocks(socksAddr, username, password string, build func() (transport.Tr
 	}
 
 	tun := tunnel.NewTCPTunnel(trans, false)
+	// From here on a start that fails takes down what it has built: the tunnel's
+	// network stack and the carriers, which would otherwise live on unseen.
+	drop := func(err error) string {
+		tun.Close()
+		abandon(trans)
+		return fail(err)
+	}
 	if e := tun.Err(); e != nil {
-		return fail(e)
+		return drop(e)
 	}
 
-	if err := trans.Start(); err != nil {
-		return fail(err)
+	if err := start.run(trans); err != nil {
+		return drop(err)
 	}
 
 	srv := socks5.NewSOCKS5Server(socksAddr, tun)
@@ -90,15 +101,17 @@ func startSocks(socksAddr, username, password string, build func() (transport.Tr
 	// username/password is refused. Empty keeps the open listener StartSocks callers had.
 	srv.SetAuth(username, password)
 	if err := srv.Bind(); err != nil { // синхронно ловим "address in use"
-		_ = trans.Stop()
-		return fail(err)
+		return drop(err)
 	}
 
-	client.mu.Lock()
-	client.transport = trans
-	client.tun = tun
-	client.socks = srv
-	client.mu.Unlock()
+	if !client.finishStart(start, func() {
+		client.transport = trans
+		client.tun = tun
+		client.socks = srv
+	}) {
+		_ = srv.Close()
+		return drop(errStartCancelled)
+	}
 
 	appendLog(fmt.Sprintf("[ANDROID] SOCKS5 на %s (openflux как нода)", socksAddr))
 	utils.SafeGo("mobile.socks", func() { _ = srv.Start() }) // блокируется; Close() разблокирует

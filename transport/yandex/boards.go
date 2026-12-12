@@ -1258,6 +1258,14 @@ func (t *BoardsTransport) connectAndServe(info boardsInfo) error {
 	sess.creatorHash.Store(&creator)
 	t.session.Store(sess)
 	defer sess.close()
+	defer conn.Close()
+	select {
+	case <-t.done:
+		// Stopped while the socket was being opened: Stop had no session to
+		// close yet, and the guest would stay on the board.
+		return nil
+	default:
+	}
 
 	if err := t.handshake(sess); err != nil {
 		conn.Close()
