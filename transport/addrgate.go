@@ -35,23 +35,13 @@ func (g *AddressGate) Reserve(now time.Time) time.Duration {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	tat := g.tat
-	var f *os.File
-	if g.File != "" {
-		if fh, err := os.OpenFile(g.File, os.O_RDWR|os.O_CREATE, 0o666); err == nil {
-			if lockFile(fh) == nil {
-				f = fh
-				defer func() {
-					_ = unlockFile(f)
-					_ = f.Close()
-				}()
-				var b [8]byte
-				if n, _ := f.ReadAt(b[:], 0); n == 8 {
-					if shared := time.Unix(0, int64(binary.BigEndian.Uint64(b[:]))); shared.After(tat) {
-						tat = shared
-					}
-				}
-			} else {
-				_ = fh.Close()
+	f := openShared(g.File)
+	if f != nil {
+		defer closeShared(f)
+		var b [8]byte
+		if n, _ := f.ReadAt(b[:], 0); n == 8 {
+			if shared := time.Unix(0, int64(binary.BigEndian.Uint64(b[:]))); shared.After(tat) {
+				tat = shared
 			}
 		}
 	}
@@ -67,4 +57,26 @@ func (g *AddressGate) Reserve(now time.Time) time.Duration {
 		_, _ = f.WriteAt(b[:], 0)
 	}
 	return max(wait, 0)
+}
+
+// openShared opens and locks a file the processes of this host share; nil if
+// there is none or it cannot be locked, and the state is this process's alone.
+func openShared(path string) *os.File {
+	if path == "" {
+		return nil
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE, 0o666)
+	if err != nil {
+		return nil
+	}
+	if lockFile(f) != nil {
+		_ = f.Close()
+		return nil
+	}
+	return f
+}
+
+func closeShared(f *os.File) {
+	_ = unlockFile(f)
+	_ = f.Close()
 }

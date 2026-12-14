@@ -34,7 +34,7 @@ func TestLiveCups(t *testing.T) {
 
 	start := time.Now()
 	exit := mustStart(t, "", false, cfg)
-	packed := packRooms(exit.RoomUUIDs())
+	packed := exit.RoomList() // as the exit prints it: the list says that it stripes
 	client := mustStart(t, packed, true, cfg)
 	waitFor(t, 60*time.Second, "all channels up", func() bool {
 		return allConnected(exit) && allConnected(client)

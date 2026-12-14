@@ -68,7 +68,6 @@ func expectInOrder(t *testing.T, p *peer, n int, within time.Duration) {
 // so the window stays below what the slowest setup here moves in that time.
 // It gives up when the receiving side has.
 func sendWindowed(t *testing.T, from *peer, n int, received *atomic.Int64, rxDone <-chan struct{}) {
-	t.Helper()
 	window := int64(192 << 10)
 	if raceEnabled {
 		// A runner under -race moves far less than 192 KB in CoDel's 150 ms
@@ -76,6 +75,15 @@ func sendWindowed(t *testing.T, from *peer, n int, received *atomic.Int64, rxDon
 		// tests count on.
 		window = 64 << 10
 	}
+	sendWindowedWin(t, from, n, received, rxDone, window)
+}
+
+// sendWindowedWin is sendWindowed with an explicit window, for a carrier held
+// to a rate well below the others': there TCP above the tunnel would keep a
+// smaller window in flight, and a window sized for a fast lane would pile up
+// in the stripe's queue past CoDel's target and lose frames.
+func sendWindowedWin(t *testing.T, from *peer, n int, received *atomic.Int64, rxDone <-chan struct{}, window int64) {
+	t.Helper()
 	var sent int64
 	for i := 0; i < n; i++ {
 		f := seqFrame(i)

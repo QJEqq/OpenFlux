@@ -3,6 +3,7 @@ package cupsonline
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/sergi/go-diff/diffmatchpatch"
 
 	"github.com/p1neappleXpress/OpenFlux/netbind"
 	"github.com/p1neappleXpress/OpenFlux/transport"
@@ -58,6 +60,34 @@ type CupsonlineConfig struct {
 	// новую комнату, так что долбить её нельзя.
 	RoomGoneRetryMin time.Duration
 	RoomGoneRetryMax time.Duration
+
+	// How long the rooms ask nothing after cups.online refused to let one in
+	// for the address's limit (transport.AddressPause, shared by the host's
+	// cores like the AddressGate). Each refused room used to come back at once
+	// with fresh tokens, five times in as many seconds, and was then taken for
+	// closed: some 240 requests for eight rooms, which kept the address over
+	// its limit, and a node's channel could not start (live, 2026-12-14). After
+	// it the rooms go LimitPauseStep apart: two or three have asked before the
+	// first answer is in, and a node's 64 are all back in some 13 s.
+	//
+	// Refused again and again, a node asks ever more rarely, down to once in
+	// LimitPauseMax: that night the refusals outlasted half an hour without a
+	// single request. A client stops at LimitPauseMaxClient: a phone moves to
+	// another address, and nothing would tell it that it may ask from there.
+	LimitPauseMin       time.Duration
+	LimitPauseMax       time.Duration
+	LimitPauseMaxClient time.Duration
+	LimitPauseStep      time.Duration
+
+	// EnterRate is how many of their saved rooms the exits of a host enter a
+	// second, all of them together, after the first EnterBurst; 0 does not pace
+	// them (transport.AddressGate, its file next to AddrGateFile). AddrRate is
+	// no help there: entering a room is two page loads and a socket before the
+	// first message. A node whose cores had all just been restarted loaded the
+	// pages of every channel within the same second, 48 rooms on six channels.
+	// A client has one channel and is not paced. CUPS_ENTER_RATE overrides it.
+	EnterRate  float64
+	EnterBurst int
 
 	// Батчинг внутри одного WS. Данные едут в целых row/column курсоров
 	// (bytesPerNumber байт на число, два числа на курсор): cups.online больше
@@ -164,6 +194,14 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 
 		RoomGoneRetryMin: time.Minute,
 		RoomGoneRetryMax: 30 * time.Minute,
+
+		LimitPauseMin:       10 * time.Second,
+		LimitPauseMax:       30 * time.Minute,
+		LimitPauseMaxClient: time.Minute,
+		LimitPauseStep:      200 * time.Millisecond,
+
+		EnterRate:  1,
+		EnterBurst: 8,
 
 		BatchMaxPackets: 256,
 		BatchMaxBytes:   22000,
@@ -274,6 +312,11 @@ func authorize(ctx context.Context, roomURL string, session *http.Client) (*cups
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
 		return nil, fmt.Errorf("%w: GET room status %d", errRoomGone, resp.StatusCode)
 	}
+	// A page is refused with 403 for the same reason: 32 loads within eight
+	// seconds all were, and the eight after them were not (live, 2026-12-14).
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusForbidden {
+		return nil, fmt.Errorf("%w: GET room status %d", errLimited, resp.StatusCode)
+	}
 	if resp.StatusCode != 200 {
 		return nil, fmt.Errorf("GET room status %d", resp.StatusCode)
 	}
@@ -319,6 +362,9 @@ func authorize(ctx context.Context, roomURL string, session *http.Client) (*cups
 	}
 	body2, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
+	if resp2.StatusCode == http.StatusTooManyRequests {
+		return nil, fmt.Errorf("%w: sub token status %d", errLimited, resp2.StatusCode)
+	}
 	if resp2.StatusCode != 200 {
 		return nil, fmt.Errorf("sub token status %d", resp2.StatusCode)
 	}
@@ -343,6 +389,10 @@ var (
 	// errRefused marks Centrifugo turning our tokens down, with an error
 	// reply or by hanging up mid-handshake. Only a fresh join fixes that.
 	errRefused = errors.New("refused")
+	// errLimited marks cups.online refusing the address for asking too often
+	// (429, a page with 403 too). Neither the room nor its tokens are at fault:
+	// only time helps.
+	errLimited = errors.New("limited")
 	errNoRoom  = errors.New("cups: нет подключённой комнаты")
 	errStopped = errors.New("cups: транспорт остановлен")
 )
@@ -393,7 +443,7 @@ func readReply(conn *websocket.Conn, timeout time.Duration, id int, what string,
 			}
 		}
 		if refusal != nil {
-			return fmt.Errorf("%w: %s: %v", errRefused, what, refusal)
+			return fmt.Errorf("%w: %s: %w", errRefused, what, refusal)
 		}
 		if found {
 			return nil
@@ -418,7 +468,11 @@ func matchReply(line []byte, id int) (bool, error) {
 		return false, nil
 	}
 	if reply.Error != nil {
-		return true, fmt.Errorf("%d %s", reply.Error.Code, reply.Error.Message)
+		err := fmt.Errorf("%d %s", reply.Error.Code, reply.Error.Message)
+		if reply.Error.Code == http.StatusTooManyRequests {
+			err = fmt.Errorf("%w: %v", errLimited, err)
+		}
+		return true, err
 	}
 	return true, nil
 }
@@ -520,6 +574,9 @@ func createRooms(ctx context.Context, baseURL string, n int, pause time.Duration
 		}
 		if a == nil {
 			utils.Debugf("[CUPS] room %d skipped: %v", i+1, lastErr)
+			if errors.Is(lastErr, errLimited) {
+				break // the address is refused, so would be the next one
+			}
 			continue
 		}
 		out = append(out, a)
@@ -529,7 +586,7 @@ func createRooms(ctx context.Context, baseURL string, n int, pause time.Duration
 		}
 	}
 	if len(out) == 0 {
-		return nil, fmt.Errorf("could not create any room: %v", lastErr)
+		return nil, fmt.Errorf("could not create any room: %w", lastErr)
 	}
 	return out, nil
 }
@@ -632,6 +689,12 @@ type cupsWS struct {
 	gate *transport.AddressGate
 	// refusedAt and takenAt are the transport's (see SendBlocked).
 	refusedAt, takenAt *atomic.Int64
+	// limit is the pause the host's rooms keep once one was refused entry for
+	// the address's limit; limitTold is the one the journal was told of.
+	limit     *transport.AddressPause
+	limitTold *atomic.Int64
+	// enter paces the joins of an exit's rooms, nil: at once (see EnterRate).
+	enter *transport.AddressGate
 
 	// authPtr is swapped on every re-join (fresh tokens), so it's atomic. It
 	// stays nil until the room has been entered at least once.
@@ -684,7 +747,221 @@ type cupsWS struct {
 	// (see pullLoop), so it is read on its own, without a stream buffer.
 	framed bool
 
+	// Shared-document channel. cups gates shared_editor_change_cursors (one
+	// write, then 403), so data rides shared_editor_change_code: the room's
+	// document is two slots joined by a fixed separator - "<slotA>\n####\n
+	// <slotB>" - and the exit (slot A) and the client (slot B) each replace
+	// only their own slot with a diff-match-patch patch, so a patch for one
+	// slot never touches the other (the separator anchors its context; '#'
+	// cannot occur in base64). Each code_update push carries the whole
+	// document; a peer reads the slot it does not own. Touched by the send
+	// goroutine (sendChunkID) and the read goroutine (applyDoc) under docMu.
+	writesSlotA bool
+	dmp         *diffmatchpatch.DiffMatchPatch
+	docMu       sync.Mutex
+	rawDoc      string // last-seen full server document (both slots)
+	rawVer      int64  // its version
+	myVal       string // base64 of our slot's current value, as on the server
+	sawSep      bool   // whether the two-slot separator is in play yet
+	// Deduping peer updates goes by version, not content: consecutive parts of
+	// one packet can be byte-identical (repetitive data on 256-aligned cuts),
+	// so a content check would drop a real part. Each write gets a unique room
+	// version; myVers holds the versions of our own writes (from their replies)
+	// so their echoes are skipped, and lastPeerVer is the newest peer write
+	// delivered, so redeliveries and our echoes never reach the stream twice.
+	// cups.online shows a write to the room before it answers the writer, so an
+	// echo mostly comes while its version is still unknown: applyDoc tells it by
+	// the slots instead, and echoVer is the newest one it has seen go by.
+	myVers      map[int64]bool
+	lastPeerVer int64
+	echoVer     int64
+
 	stats *channelStats
+}
+
+// docSep joins the two slots of a room's shared document. It is long enough
+// (and made of a byte base64 never emits) that a diff-match-patch patch
+// replacing one slot keeps its whole context on the stable side of the
+// separator, so patches for the two slots never collide - verified live
+// against cups.online's server, including under stale concurrent patches.
+const docSep = "\n####\n"
+
+// mySlotOf and peerSlotOf split a document into the slot we write and the slot
+// the peer writes. The separator's first occurrence divides them.
+func (w *cupsWS) mySlotOf(doc string) (string, bool) {
+	i := strings.Index(doc, docSep)
+	if i < 0 {
+		return "", false
+	}
+	if w.writesSlotA {
+		return doc[:i], true
+	}
+	return doc[i+len(docSep):], true
+}
+
+func (w *cupsWS) peerSlotOf(doc string) (string, bool) {
+	i := strings.Index(doc, docSep)
+	if i < 0 {
+		return "", false
+	}
+	if w.writesSlotA {
+		return doc[i+len(docSep):], true
+	}
+	return doc[:i], true
+}
+
+// setMySlot returns doc with our slot set to val, the peer's slot and the
+// separator left intact. When doc has no separator yet (the bare room
+// template, or an empty room) it lays one down, our slot on our side and the
+// peer's side empty.
+func (w *cupsWS) setMySlot(doc, val string) string {
+	i := strings.Index(doc, docSep)
+	if w.writesSlotA {
+		if i < 0 {
+			return val + docSep
+		}
+		return val + doc[i:] // doc[i:] == separator + peer slot
+	}
+	if i < 0 {
+		return docSep + val
+	}
+	return doc[:i+len(docSep)] + val
+}
+
+// slotPatch builds the change_code diff that replaces our slot in doc (the
+// last full document the server showed us) with val, leaving the peer's slot
+// be. The diffs are spelled out from the known change rather than found by a
+// text diff: that skips diff-match-patch's O(n*d) scan of two unrelated base64
+// blobs, which dominated the send cost. The whole other side of the document
+// rides as equal context, so the patch carries the real position of our slot;
+// the server (and patchMake here) keep only a few characters of context around
+// the change, so the patch itself stays small. Position matters because the
+// server locates a patch within a bounded distance of where it expects it: a
+// patch anchored only by the separator, as if the peer's slot were empty, is
+// unfindable once that slot holds kilobytes of data, and the write is lost.
+// With no separator yet (the first write) the room is still the bare template,
+// so fall back to a diff of the whole thing, which lays the separator down.
+func (w *cupsWS) slotPatch(doc, old, val string) string {
+	i := strings.Index(doc, docSep)
+	if i < 0 {
+		return w.dmp.PatchToText(w.dmp.PatchMake(doc, w.setMySlot(doc, val)))
+	}
+	change := make([]diffmatchpatch.Diff, 0, 2)
+	if old != "" {
+		change = append(change, diffmatchpatch.Diff{Type: diffmatchpatch.DiffDelete, Text: old})
+	}
+	if val != "" {
+		change = append(change, diffmatchpatch.Diff{Type: diffmatchpatch.DiffInsert, Text: val})
+	}
+	// The peer's side of doc rides as equal context, so the patch carries the
+	// true position of our slot; old is what we last put there, which may run
+	// ahead of doc when a batch sends several patches before any reply, so the
+	// patches still chain. patchMake keeps only a few characters of the context
+	// around the change, so the patch stays small whatever the peer's slot.
+	var diffs []diffmatchpatch.Diff
+	if w.writesSlotA {
+		after := doc[i:] // separator + peer slot
+		diffs = append(change, diffmatchpatch.Diff{Type: diffmatchpatch.DiffEqual, Text: after})
+	} else {
+		before := doc[:i+len(docSep)] // peer slot + separator
+		diffs = append([]diffmatchpatch.Diff{{Type: diffmatchpatch.DiffEqual, Text: before}}, change...)
+	}
+	return w.dmp.PatchToText(w.dmp.PatchMake(diffs))
+}
+
+// seeDocLocked keeps the newest document the server has shown us. The replies
+// to our writes and the room's pushes overtake one another, and going back to
+// an older document would make the next echo look like news from the peer.
+func (w *cupsWS) seeDocLocked(code string, ver int64) {
+	if ver != 0 && ver < w.rawVer {
+		return
+	}
+	w.rawDoc, w.rawVer = code, ver
+	if strings.Contains(code, docSep) {
+		w.sawSep = true
+	}
+}
+
+// changedLocked compares a document with the newest one seen so far: ours if
+// our slot moved, which only a write of ours does, news if the peer's did. An
+// older document says nothing about who wrote what: not ours, and maybe news.
+func (w *cupsWS) changedLocked(code string, ver int64) (ours, news bool) {
+	if ver != 0 && ver < w.rawVer {
+		return false, true
+	}
+	mine, _ := w.mySlotOf(code)
+	had, _ := w.mySlotOf(w.rawDoc)
+	peer, _ := w.peerSlotOf(code)
+	was, _ := w.peerSlotOf(w.rawDoc)
+	return mine != had, peer != was
+}
+
+// absorbMine takes in the document our own change_code reply returned: it pins
+// our slot to the server's copy, so the next patch is built on exactly what the
+// server holds (healing any drift a refused write left), and records the
+// write's version, unless its code_update echo has been here already, so that
+// applyDoc recognizes the echo and skips it. One write is in flight at a time
+// (window 1), so the reply always reflects our latest patch and the pin never
+// rewinds us.
+func (w *cupsWS) absorbMine(code string, ver int64) {
+	w.docMu.Lock()
+	defer w.docMu.Unlock()
+	w.seeDocLocked(code, ver)
+	if m, ok := w.mySlotOf(w.rawDoc); ok { // the newest one, this write in it
+		w.myVal = m
+	}
+	if ver > w.echoVer {
+		w.myVers[ver] = true
+	}
+}
+
+// applyDoc takes in a server document from a code_update push and hands the
+// peer's slot on when it is a new peer write. Each write has a unique room
+// version: our own (in myVers, from their replies) are echoes and skipped; one
+// at or below the last peer write delivered is a redelivery and skipped; any
+// other is new peer data, delivered whatever its bytes - except a document
+// where only our own slot moved, an echo ahead of its reply. Taken for the
+// peer's, it would hand on once more what the peer's slot still holds: a packet
+// twice over, or, after the peer restarted, a piece of its previous run.
+func (w *cupsWS) applyDoc(code string, ver int64) {
+	w.docMu.Lock()
+	ours, news := w.changedLocked(code, ver)
+	w.seeDocLocked(code, ver)
+	if ours {
+		w.echoVer = ver
+	}
+	switch {
+	case ver != 0 && w.myVers[ver]:
+		delete(w.myVers, ver) // our own echo
+		w.docMu.Unlock()
+		return
+	case ver != 0 && ver <= w.lastPeerVer:
+		w.docMu.Unlock()
+		return // redelivery or older
+	case ours && !news:
+		w.docMu.Unlock()
+		return // our own echo, ahead of its reply
+	}
+	peer, ok := w.peerSlotOf(code)
+	if !ok {
+		w.docMu.Unlock()
+		return
+	}
+	if ver != 0 {
+		w.lastPeerVer = ver
+		for k := range w.myVers { // prune: those versions can no longer recur
+			if k <= ver {
+				delete(w.myVers, k)
+			}
+		}
+	}
+	w.docMu.Unlock()
+
+	decoded, err := base64.StdEncoding.DecodeString(peer)
+	if err != nil {
+		return
+	}
+	w.deliverStream(decoded)
 }
 
 func (w *cupsWS) nextID() int64 { return w.rpcID.Add(1) }
@@ -734,9 +1011,21 @@ func (w *cupsWS) run() {
 	// Start hands over freshly joined rooms; one it couldn't enter has no
 	// tokens yet and has to be joined first.
 	needJoin := w.auth() == nil
-	for w.ctx.Err() == nil {
+	for w.mayAsk() {
 		if needJoin || w.dead.Load() {
+			if d := w.enter.Reserve(time.Now()); d > 0 {
+				if !sleepCtx(w.ctx, d) {
+					return
+				}
+				if !w.limit.Until().IsZero() {
+					continue // others were refused meanwhile
+				}
+			}
 			if err := w.join(); err != nil {
+				if errors.Is(err, errLimited) {
+					w.limit.Refused(time.Now())
+					continue
+				}
 				if !sleepCtx(w.ctx, w.retryDelay(delay)) {
 					return
 				}
@@ -752,6 +1041,10 @@ func (w *cupsWS) run() {
 			return
 		}
 		utils.Debugf("[CUPS] ws error (%s): %v", w.roomUUID, err)
+		if errors.Is(err, errLimited) {
+			w.limit.Refused(time.Now())
+			continue // the room and its tokens are fine: no strike, no re-join
+		}
 		if wasReady {
 			delay = w.config.ReconnectMinDelay
 			fails = 0
@@ -771,6 +1064,21 @@ func (w *cupsWS) run() {
 		}
 		delay = w.backoff(delay)
 	}
+}
+
+// mayAsk waits until cups.online may be asked to let the room in: at once, or
+// once the address's pause is over (see CupsonlineConfig.LimitPauseMin).
+func (w *cupsWS) mayAsk() bool {
+	tellLimit(w.limitTold, w.limit.Until())
+	return w.limit.Wait(w.ctx)
+}
+
+// tellLimit tells the journal, once per pause, why the channel is not up.
+func tellLimit(told *atomic.Int64, until time.Time) {
+	if until.IsZero() || told.Swap(until.UnixNano()) == until.UnixNano() {
+		return
+	}
+	utils.Infof("[CUPS] Cups: сайт отказывает этому адресу: слишком много запросов, нужно подождать. Комнаты целы, пересоздавать их не нужно: канал поднимется сам. Следующая попытка через %s", time.Until(until).Round(time.Second))
 }
 
 // retryDelay is the wait before the next attempt: the usual backoff, or the
@@ -852,8 +1160,11 @@ func (w *cupsWS) connectAndServe() error {
 		ReadBufferSize:   w.config.ReadBufferSize,
 		WriteBufferSize:  w.config.WriteBufferSize,
 	}
-	conn, _, err := dialer.DialContext(w.ctx, wsURL, header)
+	conn, resp, err := dialer.DialContext(w.ctx, wsURL, header)
 	if err != nil {
+		if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			return fmt.Errorf("%w: dial: %v", errLimited, err)
+		}
 		return fmt.Errorf("dial: %w", err)
 	}
 	// Stop mustn't have to wait for the server's next message to take the
@@ -874,6 +1185,15 @@ func (w *cupsWS) connectAndServe() error {
 	// Fresh socket, fresh stream: drop any half-assembled packet from before.
 	w.recvBufs = nil
 	w.recvSince = nil
+	// Fresh socket, fresh document view: initDoc below reseeds it from the
+	// server after subscribe. sawSep stays off so the first patch is built on
+	// the real document; lastPeerVer is set by initDoc to the room's current
+	// version so what was already in the peer's slot is not replayed as new.
+	w.docMu.Lock()
+	w.rawDoc, w.myVal, w.sawSep, w.lastPeerVer = "", "", false, 0
+	w.rawVer, w.echoVer = 0, 0
+	w.myVers = map[int64]bool{}
+	w.docMu.Unlock()
 	// The replies to RPCs sent on the old socket will never come; start the
 	// in-flight count and its ids clean so the puller isn't stuck at the
 	// window forever.
@@ -896,7 +1216,17 @@ func (w *cupsWS) connectAndServe() error {
 	if err := readReply(conn, w.config.WSHandshakeTimeout, 2, "subscribe", w.handleReply); err != nil {
 		return err
 	}
+	// Learn the room's current shared document before any patch, and (on the
+	// exit) lay down the two-slot separator if the room is still the template,
+	// so the client has an anchor to write its slot against.
+	if err := w.initDoc(conn); err != nil {
+		return err
+	}
 	w.connected.Store(true)
+	w.limit.Taken()
+	if w.limitTold.Swap(0) != 0 {
+		utils.Infof("[CUPS] Cups: сайт снова отвечает, комнаты подключаются")
+	}
 	w.markAlive()
 	select {
 	case w.wake <- struct{}{}:
@@ -918,6 +1248,130 @@ func (w *cupsWS) connectAndServe() error {
 	}
 }
 
+// initDoc seeds our view of the room's shared document right after subscribe,
+// over the still-synchronous socket (the read loop has not started). It reads
+// shared_editor_room_info; the exit then lays down the two-slot separator if
+// the room is still the bare template, so both slots exist before either side
+// writes data and the client never has to transform the template itself.
+func (w *cupsWS) initDoc(conn *websocket.Conn) error {
+	a := w.auth()
+	if !w.takeTurn() {
+		return errStopped
+	}
+	id := w.nextID()
+	if err := w.writeJSON(map[string]interface{}{
+		"id": id, "rpc": map[string]interface{}{
+			"method": "shared_editor_room_info",
+			"data":   map[string]interface{}{"room": a.roomUUID},
+		},
+	}); err != nil {
+		return err
+	}
+	d, err := w.readRPCData(conn, id)
+	if err != nil {
+		return fmt.Errorf("room_info: %w", err)
+	}
+	code, ver := docCodeVer(d)
+	w.docMu.Lock()
+	w.rawDoc, w.rawVer = code, ver
+	w.lastPeerVer = ver // whatever is in the peer slot now is not new data
+	if strings.Contains(code, docSep) {
+		w.sawSep = true
+		if m, ok := w.mySlotOf(code); ok {
+			w.myVal = m
+		}
+	}
+	needSep := w.writesSlotA && !w.sawSep
+	w.docMu.Unlock()
+
+	if !needSep {
+		return nil
+	}
+	// Exit only: establish the separator (both slots empty) so the client has
+	// an anchor. setMySlot on a doc with no separator lays one down.
+	w.docMu.Lock()
+	neu := w.setMySlot(w.rawDoc, "")
+	diff := w.dmp.PatchToText(w.dmp.PatchMake(w.rawDoc, neu))
+	w.sawSep = true
+	w.docMu.Unlock()
+	if !w.takeTurn() {
+		return errStopped
+	}
+	id = w.nextID()
+	if err := w.writeJSON(map[string]interface{}{
+		"id": id, "rpc": map[string]interface{}{
+			"method": "shared_editor_change_code",
+			"data":   map[string]interface{}{"diff": diff, "room": a.roomUUID, "user": a.userUUID},
+		},
+	}); err != nil {
+		return err
+	}
+	d, err = w.readRPCData(conn, id)
+	if err != nil {
+		return fmt.Errorf("init separator: %w", err)
+	}
+	code, ver = docCodeVer(d)
+	w.docMu.Lock()
+	w.rawDoc, w.rawVer = code, ver
+	if ver != 0 {
+		// Our own write: its code_update echo must be skipped, and it is not
+		// new peer data, so hold the peer-version watermark at it too.
+		w.myVers[ver] = true
+		if ver > w.lastPeerVer {
+			w.lastPeerVer = ver
+		}
+	}
+	if m, ok := w.mySlotOf(code); ok {
+		w.myVal = m
+	}
+	w.docMu.Unlock()
+	return nil
+}
+
+// takeTurn waits for the address's budget to let one more request go (see
+// CupsonlineConfig.AddrRate); false if the transport stopped first.
+func (w *cupsWS) takeTurn() bool {
+	d := w.gate.Reserve(time.Now())
+	return d <= 0 || sleepCtx(w.ctx, d)
+}
+
+// readRPCData reads from the socket until the reply to command id arrives and
+// returns its rpc.data, answering any server ping in the meantime. It is used
+// only during setup, before the asynchronous read loop starts.
+func (w *cupsWS) readRPCData(conn *websocket.Conn, id int64) (map[string]interface{}, error) {
+	deadline := time.Now().Add(w.config.WSHandshakeTimeout)
+	for {
+		conn.SetReadDeadline(deadline)
+		_, raw, err := conn.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		for _, line := range splitFrame(raw) {
+			if isPing(line) {
+				_ = w.writeRaw([]byte("{}"))
+				continue
+			}
+			var o map[string]interface{}
+			if json.Unmarshal(line, &o) != nil {
+				continue
+			}
+			idf, ok := o["id"].(float64)
+			if !ok || int64(idf) != id {
+				continue // a push arriving early; ignore until the read loop runs
+			}
+			if e, bad := o["error"]; bad {
+				if isRateLimited(e) {
+					return nil, fmt.Errorf("%w: %v", errLimited, e)
+				}
+				return nil, fmt.Errorf("%w: %v", errRefused, e)
+			}
+			rpc, _ := o["rpc"].(map[string]interface{})
+			d, _ := rpc["data"].(map[string]interface{})
+			return d, nil
+		}
+	}
+}
+
 func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 	t := time.NewTicker(w.config.KeepAliveInterval)
 	defer t.Stop()
@@ -928,6 +1382,7 @@ func (w *cupsWS) keepAliveLoop(stop chan struct{}) {
 		case <-w.ctx.Done():
 			return
 		case <-t.C:
+			w.gate.Reserve(time.Now()) // it counts, though it does not wait
 			_ = w.writeJSON(map[string]interface{}{
 				"rpc": map[string]interface{}{
 					"method": "shared_editor_ping",
@@ -1118,7 +1573,7 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		}
 		// The address's budget, kept ahead of time by every room of the host
 		// (see CupsonlineConfig.AddrRate), and after a 429 anyway the brake.
-		if d := w.gate.Reserve(time.Now()); d > 0 && !sleepCtx(w.ctx, d) {
+		if !w.takeTurn() {
 			return
 		}
 		if w.brake != nil && !w.brake.Wait(w.ctx) {
@@ -1183,32 +1638,47 @@ func (w *cupsWS) pace() error {
 }
 
 // sendChunk sends one message: a 2-byte length of the chunk, then the chunk,
-// packed into cursor integers. The length lets the peer strip the zero
-// padding exactly before stitching the byte stream back.
+// base64-encoded into our slot of the room's shared document. The length lets
+// the peer frame the byte stream back when a batch was cut across messages.
 func (w *cupsWS) sendChunk(chunk []byte) error {
 	return w.sendChunkID(chunk, w.nextID())
 }
 
 // sendChunkID is sendChunk with the command id chosen by the caller, so the
-// striped puller can track the id it just put in flight.
+// striped puller can track the id it just put in flight. It writes our slot
+// of the shared document with a diff-match-patch patch sent as
+// shared_editor_change_code; the patch replaces only our slot, so the peer's
+// slot (and whatever it is writing there) is left untouched.
 func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 	payload := make([]byte, 2+len(chunk))
 	binary.BigEndian.PutUint16(payload[:2], uint16(len(chunk)))
 	copy(payload[2:], chunk)
+	val := base64.StdEncoding.EncodeToString(payload)
 
-	msg := map[string]interface{}{
+	w.docMu.Lock()
+	// Patch our slot from its last value (myVal) to the new one, positioned in
+	// the last document the server showed us (rawDoc) so the peer's slot gives
+	// the patch its true place and the server finds it even when that slot is
+	// large. myVal, not rawDoc's copy of our slot, is the base, so a batch's
+	// patches chain before their replies land. On the first write rawDoc is
+	// still the bare template and slotPatch lays the separator down.
+	diff := w.slotPatch(w.rawDoc, w.myVal, val)
+	w.sawSep = true
+	w.myVal = val
+	w.docMu.Unlock()
+
+	a := w.auth()
+	return w.writeJSON(map[string]interface{}{
 		"rpc": map[string]interface{}{
-			"method": "shared_editor_change_cursors",
+			"method": "shared_editor_change_code",
 			"data": map[string]interface{}{
-				"cursors": cursorsFromBytes(payload),
-				"ranges":  []interface{}{},
-				"room":    w.auth().roomUUID,
-				"user":    w.auth().userUUID,
+				"diff": diff,
+				"room": a.roomUUID,
+				"user": a.userUUID,
 			},
 		},
 		"id": id,
-	}
-	return w.writeJSON(msg)
+	})
 }
 
 // bytesPerNumber is how many bytes ride in one row/column integer. cups.online
@@ -1300,16 +1770,30 @@ func (w *cupsWS) handleReply(raw []byte) {
 	if idf, ok := obj["id"].(float64); ok {
 		if _, had := w.dataIDs.LoadAndDelete(int64(idf)); had {
 			ours = true
-			if w.inflight.Add(-1) < 0 {
-				w.inflight.Store(0)
-			}
-			select {
-			case w.wake <- struct{}{}:
-			default:
-			}
 		}
 	}
 	e, refused := obj["error"]
+	if ours && !refused {
+		// Our change_code applied: its reply carries the whole resulting
+		// document. Take it in (pin our slot, record the version) before the
+		// puller is woken, so the next patch builds on what the server holds.
+		if rpc, _ := obj["rpc"].(map[string]interface{}); rpc != nil {
+			if d, _ := rpc["data"].(map[string]interface{}); d != nil {
+				code, ver := docCodeVer(d)
+				w.absorbMine(code, ver)
+			}
+		}
+	}
+	if ours {
+		// Free the ack-gate slot and wake the puller for the next patch.
+		if w.inflight.Add(-1) < 0 {
+			w.inflight.Store(0)
+		}
+		select {
+		case w.wake <- struct{}{}:
+		default:
+		}
+	}
 	if ours && w.refusedAt != nil {
 		if refused && isRateLimited(e) {
 			w.refusedAt.Store(time.Now().UnixNano())
@@ -1330,6 +1814,8 @@ func (w *cupsWS) handleReply(raw []byte) {
 		}
 		return
 	}
+	// A shared-document update from the room: hand it to applyDoc, which pulls
+	// out the peer's slot and delivers it when it changed.
 	push, ok := obj["push"].(map[string]interface{})
 	if !ok {
 		return
@@ -1339,38 +1825,35 @@ func (w *cupsWS) handleReply(raw []byte) {
 	if data == nil {
 		return
 	}
-	if t, _ := data["type"].(string); t != "cursors_update" {
+	if t, _ := data["type"].(string); t != "code_update" {
 		return
 	}
 	payload, _ := data["payload"].(map[string]interface{})
 	if payload == nil {
 		return
 	}
-	sender, _ := payload["user_uuid"].(string)
-	if sender == w.auth().userUUID {
-		return
+	code, ver := docCodeVer(payload)
+	w.applyDoc(code, ver)
+}
+
+// docCodeVer reads the code and version a change_code reply or a code_update
+// push carries.
+func docCodeVer(m map[string]interface{}) (string, int64) {
+	code, _ := m["code"].(string)
+	ver := int64(0)
+	if f, ok := m["version"].(float64); ok {
+		ver = int64(f)
 	}
-	cursors, _ := payload["cursors"].([]interface{})
-	if len(cursors) == 0 {
-		return
-	}
-	// Rebuild the blob from the cursor integers, two per cursor in order, the
-	// reverse of cursorsFromBytes.
-	nums := make([]uint64, 0, len(cursors)*2)
-	for _, c := range cursors {
-		m, _ := c.(map[string]interface{})
-		if m == nil {
-			return
-		}
-		row, ok := asCursorInt(m["row"])
-		if !ok {
-			return
-		}
-		col, _ := asCursorInt(m["column"])
-		nums = append(nums, row, col)
-	}
-	decoded := bytesFromNumbers(nums)
-	// Strip the padding: the first two bytes are how many real bytes follow.
+	return code, ver
+}
+
+// deliverStream frames the peer's decoded bytes back into packets and hands
+// them on. A batch cut across messages (sendBatch) arrives as several slot
+// values in a row, so a tail that does not complete a packet is held for the
+// next one. One peer writes this room's other slot, so one running buffer
+// suffices; it is touched only by the read goroutine and reset on reconnect.
+func (w *cupsWS) deliverStream(decoded []byte) {
+	// The first two bytes say how many real bytes follow.
 	if len(decoded) < 2 {
 		return
 	}
@@ -1384,20 +1867,12 @@ func (w *cupsWS) handleReply(raw []byte) {
 		return
 	}
 
-	// Append to the running stream and pull out whole packets; a packet split
-	// across messages completes once the rest of it arrives.
+	const sender = "peer"
 	if w.recvBufs == nil {
 		w.recvBufs = make(map[string][]byte)
 		w.recvSince = make(map[string]time.Time)
 	}
 	now := cupsNow()
-	// A packet whose rest never came (a message of the sender's batch was
-	// lost) would hold the stream out of sync until some length happened to
-	// line it up again, and everything the sender sent meanwhile was lost.
-	// A batch comes as a burst of messages a pacing interval apart, so a part
-	// still waiting after StreamResyncAfter is given up and this message
-	// starts the stream afresh: the first message of every batch begins at a
-	// packet boundary.
 	pending := len(w.recvBufs[sender]) > 0
 	if pending && w.config.StreamResyncAfter > 0 && now.Sub(w.recvSince[sender]) > w.config.StreamResyncAfter {
 		utils.Debugf("[CUPS] recv %s: %d bytes of a packet never completed, starting the stream afresh", w.roomUUID, len(w.recvBufs[sender]))
@@ -1425,8 +1900,7 @@ func (w *cupsWS) handleReply(raw []byte) {
 		total += ln
 	}
 	// Keep only the unconsumed tail. onData ran already, so moving the bytes
-	// now can't disturb a packet still in flight. A member with nothing
-	// pending holds no buffer, so members who left cost nothing.
+	// now can't disturb a packet still in flight.
 	rest := append(buf[:0], buf[adv:]...)
 	switch {
 	case len(rest) == 0:
@@ -1499,6 +1973,13 @@ type CupsonlineTransport struct {
 	// SendBlocked.
 	refusedAt atomic.Int64
 	takenAt   atomic.Int64
+	limitTold atomic.Int64 // see cupsWS.limitTold
+
+	limit     *transport.AddressPause // see addressPause
+	limitOnce sync.Once
+	enter     *transport.AddressGate // see enterGate
+	enterOnce sync.Once
+	firstRoom int // which of the saved rooms an exit tries first, see joinFirst
 
 	baseURL string
 	// roomIDs are the rooms to join, from --url. Empty on an exit node
@@ -1568,6 +2049,11 @@ func NewCupsonlineTransport(rawURL string, cfg transport.TransportConfig, isClie
 	if n := envInt("CUPS_ADDR_BURST"); n > 0 {
 		t.config.AddrBurst = n
 	}
+	if s := os.Getenv("CUPS_ENTER_RATE"); s != "" {
+		if r, err := strconv.ParseFloat(s, 64); err == nil && r >= 0 {
+			t.config.EnterRate = r
+		}
+	}
 	// CUPS_ROOMS sets how many rooms a fresh exit creates (= stripe lanes).
 	// Each room relays ~130-200 KB/s, so throughput scales with rooms; the
 	// client follows whatever list the exit prints.
@@ -1623,12 +2109,22 @@ func (t *CupsonlineTransport) Start() error {
 			ctx:         t.ctx,
 			sendQueue:   make(chan []byte, t.config.SendQueueSize),
 			wake:        make(chan struct{}, 1),
-			window:      t.config.SendWindow,
+			// The change_code protocol serializes one patch per room: each patch
+			// is built on the document the previous one produced, so only one may
+			// be in flight (the real web client does the same). Rooms give the
+			// parallelism instead.
+			window:      1,
 			framed:      t.striped,
+			writesSlotA: !t.isClient,
+			dmp:         diffmatchpatch.New(),
+			myVers:      map[int64]bool{},
 			brake:       t.roomBrake(),
 			gate:        t.addressGate(),
 			refusedAt:   &t.refusedAt,
 			takenAt:     &t.takenAt,
+			limit:       t.addressPause(),
+			limitTold:   &t.limitTold,
+			enter:       t.enterGate(),
 			stats:       &channelStats{idx: i, roomUUID: s.id},
 		}
 		// Command ids 1 and 2 are connect and subscribe.
@@ -1665,20 +2161,43 @@ func (t *CupsonlineTransport) Start() error {
 // enterRooms joins the rooms from --url, or, on an exit node without them,
 // creates new ones and prints the string for the client.
 func (t *CupsonlineTransport) enterRooms() ([]roomSlot, error) {
+	limit := t.addressPause()
+	if until := limit.Until(); !until.IsZero() {
+		// A start that fails is tried again every few seconds, which must not
+		// mean a request each time.
+		tellLimit(&t.limitTold, until)
+		return nil, fmt.Errorf("%w: quiet for another %s", errLimited, time.Until(until).Round(time.Second))
+	}
+	if !limit.Wait(t.ctx) {
+		return nil, errStopped
+	}
 	if len(t.roomIDs) > 0 {
-		slots := t.joinListed()
-		joined, allGone := 0, true
+		enter := t.joinFirst
+		if t.isClient {
+			enter = t.joinListed
+		}
+		slots := enter()
+		joined, allGone, limited := 0, true, false
 		for _, s := range slots {
 			if s.auth != nil {
 				joined++
 			} else if !errors.Is(s.err, errRoomGone) {
 				allGone = false
 			}
+			limited = limited || errors.Is(s.err, errLimited)
 		}
 		if t.ctx.Err() != nil {
 			return nil, errStopped
 		}
-		utils.Infof("[CUPS] Cups: зашли в %d из %d комнат", joined, len(slots))
+		if joined == 0 && limited {
+			tellLimit(&t.limitTold, limit.Refused(time.Now()))
+			return nil, fmt.Errorf("no rooms joined: %w", errLimited)
+		}
+		if t.isClient {
+			utils.Infof("[CUPS] Cups: зашли в %d из %d комнат", joined, len(slots))
+		} else if joined > 0 {
+			utils.Infof("[CUPS] Cups: сайт пускает, комнаты подключаются по очереди (всего %d)", len(slots))
+		}
 		// The rooms that failed get a channel all the same and keep being
 		// retried. Dropping them left the peer's traffic in those rooms with
 		// nobody listening.
@@ -1703,6 +2222,9 @@ func (t *CupsonlineTransport) enterRooms() ([]roomSlot, error) {
 	}
 
 	auths, err := createRooms(t.ctx, t.baseURL, t.config.NumRooms, t.config.RoomCreatePause)
+	if errors.Is(err, errLimited) {
+		tellLimit(&t.limitTold, limit.Refused(time.Now()))
+	}
 	if err != nil {
 		return nil, fmt.Errorf("create rooms: %w", err)
 	}
@@ -1749,27 +2271,57 @@ func (t *CupsonlineTransport) setRoomList(ids []string) {
 	}
 }
 
-// joinListed enters all the listed rooms at once rather than one by one: on
-// a phone each join is two round trips, and Start blocks the app until
-// they're done.
+// joinListed enters all the listed rooms at once rather than one by one, for a
+// client: on a phone each join is two round trips, and Start blocks the app
+// until they're done.
 func (t *CupsonlineTransport) joinListed() []roomSlot {
-	slots := make([]roomSlot, len(t.roomIDs))
+	slots := t.listedSlots()
 	var wg sync.WaitGroup
-	for i, id := range t.roomIDs {
-		slots[i].id = id
+	for i := range slots {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			slots[i].auth, slots[i].err = joinRoom(t.ctx, id, nil)
+			t.joinSlot(&slots[i])
 		}()
 	}
 	wg.Wait()
-	for _, s := range slots {
-		if s.err != nil && t.ctx.Err() == nil {
-			utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(s.id), s.err)
+	return slots
+}
+
+// joinFirst enters one of the saved rooms, for an exit, and leaves the others
+// to their own loops, which take turns with the rooms of the host's other
+// channels (see CupsonlineConfig.EnterRate). Its answer stands for all of them:
+// a site that refuses the address, or does not answer, is asked once a start
+// rather than once a room. Only past a closed room it goes on to the next. The
+// start after a failed one begins with another, in case that room is at fault.
+func (t *CupsonlineTransport) joinFirst() []roomSlot {
+	slots := t.listedSlots()
+	for range slots {
+		s := &slots[t.firstRoom%len(slots)]
+		t.enterGate().Reserve(time.Now()) // it counts, though it does not wait: a start holds up the other carriers
+		if t.joinSlot(s); s.err == nil {
+			break
+		}
+		t.firstRoom++
+		if !errors.Is(s.err, errRoomGone) {
+			break
 		}
 	}
 	return slots
+}
+
+func (t *CupsonlineTransport) listedSlots() []roomSlot {
+	slots := make([]roomSlot, len(t.roomIDs))
+	for i, id := range t.roomIDs {
+		slots[i].id = id
+	}
+	return slots
+}
+
+func (t *CupsonlineTransport) joinSlot(s *roomSlot) {
+	if s.auth, s.err = joinRoom(t.ctx, s.id, nil); s.err != nil && t.ctx.Err() == nil {
+		utils.Infof("[ERROR] Cups: не удалось зайти в комнату %s: %v", shortRoom(s.id), s.err)
+	}
 }
 
 // Stop can come at any time, even before Start is done, and more than once.
@@ -2078,6 +2630,42 @@ const cupsBlockFor = 25 * time.Second
 func (t *CupsonlineTransport) SendBlocked() bool {
 	refused := t.refusedAt.Load()
 	return refused > t.takenAt.Load() && time.Since(time.Unix(0, refused)) < cupsBlockFor
+}
+
+// addressPause is the pause the host's rooms keep once cups.online refused one
+// for the address's limit, see CupsonlineConfig.LimitPauseMin. A client's is
+// apart from an exit's on the same host: theirs are not equally long.
+func (t *CupsonlineTransport) addressPause() *transport.AddressPause {
+	t.limitOnce.Do(func() {
+		c := t.config
+		t.limit = &transport.AddressPause{Min: c.LimitPauseMin, Max: c.LimitPauseMax, Step: c.LimitPauseStep}
+		file := "-pause"
+		if t.isClient {
+			t.limit.Max, file = c.LimitPauseMaxClient, "-pause-client"
+		}
+		if c.AddrGateFile != "" {
+			t.limit.File = c.AddrGateFile + file
+		}
+	})
+	return t.limit
+}
+
+// enterGate paces the rooms the host's exits enter, nil for a client and with
+// EnterRate 0. See CupsonlineConfig.EnterRate.
+func (t *CupsonlineTransport) enterGate() *transport.AddressGate {
+	if t.isClient || t.config.EnterRate <= 0 {
+		return nil
+	}
+	t.enterOnce.Do(func() {
+		t.enter = &transport.AddressGate{
+			Interval: time.Duration(float64(time.Second) / t.config.EnterRate),
+			Burst:    max(t.config.EnterBurst, 1),
+		}
+		if t.config.AddrGateFile != "" {
+			t.enter.File = t.config.AddrGateFile + "-enter"
+		}
+	})
+	return t.enter
 }
 
 // addressGate is the address's budget the transport's rooms take their turns

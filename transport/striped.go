@@ -7,6 +7,7 @@ import (
 	"math"
 	mrand "math/rand"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -303,6 +304,7 @@ func NewStripedTransportAuto(lanes []Transport, src LaneSource, maxLanes int, au
 		maxLanes: maxLanes, scale: autoscale, done: make(chan struct{})}
 	s.snd.init()
 	s.ro = newReorderBuffer(s.deliverPiece)
+	s.ro.onRestart = s.snd.forget
 	if src != nil {
 		src.SetGrowHook(func() { go s.addLane("peer lane appeared") })
 	}
@@ -915,7 +917,13 @@ type sender struct {
 	// stayed at the window for good and the lane never sent again, to the
 	// next receiver either.
 	laneFly [maxStripeLanes]int
-	lane    [maxStripeLanes]laneState
+	// probing: every window was full and silent when a lane sent its probe.
+	// Until something is acked or given up on, only probes go out: a piece
+	// resent on another lane makes room on the one that lost it, and the lanes
+	// would pass that room around until all of it went out into the silence.
+	probing  bool
+	probedAt time.Time // the last probe, whatever its lane
+	lane     [maxStripeLanes]laneState
 
 	srtt, rttvar time.Duration
 	minRTT       time.Duration
@@ -985,6 +993,26 @@ func (q *sender) enqueue(b []byte) bool {
 	return true
 }
 
+// forget drops all that was meant for the peer's previous run. Its receiver is
+// gone and took with it what it had acked out of order: the new one, told to
+// start at low, would wait for those pieces until the hole deadline, with the
+// answer to its handshake behind them. The next piece is the new low.
+func (q *sender) forget() {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for x := q.low; seqBefore(x, q.seq+1); x++ {
+		if e := &q.ring[x%txRingSize]; e.ok && e.seq == x {
+			e.ok, e.buf, e.queued = false, nil, false
+			q.land(e)
+		}
+	}
+	q.low = q.seq + 1
+	q.rtxQ = q.rtxQ[:0]
+	q.queue, q.queueBytes = nil, 0
+	q.cur, q.curStarted = nil, false
+	q.ack, q.probing = nil, false
+}
+
 // setAck replaces the ack waiting to go out: acks are cumulative, only the
 // newest one matters.
 func (q *sender) setAck(b []byte) {
@@ -1006,9 +1034,13 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	if allowed := ls.allow(now); max-len(out) > allowed {
 		max = len(out) + allowed
 	}
+	probe := false
 	if ls.winOn {
-		inflight := q.laneInflight(i)
-		if room := ls.winRoom(inflight); max-len(out) > room {
+		room := q.laneRoom(i)
+		if probe = q.probeDue(i, now); probe {
+			room, q.probing = 1, q.probing || q.allFull()
+		}
+		if max-len(out) > room {
 			max = len(out) + room
 		}
 	}
@@ -1088,6 +1120,9 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	// Held back: everything the tick allowed went out - by the pace or, at
 	// the ceiling, by the lane's clock.
 	ls.sentN(len(out)-start, len(out) >= max, now)
+	if probe && len(out) > start {
+		q.probedAt = now
+	}
 	return out
 }
 
@@ -1182,6 +1217,39 @@ func (q *sender) land(e *txEntry) {
 // not known delivered, but no more than the pieces really in flight on it.
 func (q *sender) laneInflight(i int) int {
 	return min(int(q.laneTx[i]-q.laneAck[i]), q.laneFly[i])
+}
+
+// laneRoom is how many more pieces lane i's window lets out now.
+func (q *sender) laneRoom(i int) int {
+	if q.probing {
+		return 0
+	}
+	return q.lane[i].winRoom(q.laneInflight(i))
+}
+
+func (q *sender) allFull() bool {
+	for i := range q.lane {
+		if q.lane[i].started && q.laneRoom(i) > 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// probeDue: lane i's window is full and nothing of it has been acked since.
+// Once that has lasted a retransmission timeout, what fills the window is lost
+// - the far end restarted, or the carrier was away - and no ack will ever make
+// room to send it again. So the lane may ask with one piece; the first answer
+// frees its window. The lanes ask in turn, each time an eighth of the silence
+// after the last one: some 16 pieces before all of it is given up on (13 s on
+// cups), and the far end is heard within a second or so of its return.
+func (q *sender) probeDue(i int, now time.Time) bool {
+	ls := &q.lane[i]
+	if !ls.winOn || !ls.started || q.laneRoom(i) > 0 || now.Sub(ls.sentAt) < q.rto() {
+		return false
+	}
+	oldest := &q.ring[q.low%txRingSize] // the window is full: there is one
+	return now.Sub(q.probedAt) >= now.Sub(oldest.born)/8
 }
 
 // nextPiece cuts the next piece ([flag][bytes]) off the queue.
@@ -1299,6 +1367,7 @@ func (q *sender) onAck(b []byte, now time.Time) bool {
 		e.ok, e.buf = false, nil
 		q.land(e)
 		q.delivered++
+		q.probing = false
 		d := now.Sub(e.at)
 		// Which copy came in is unknown when there were several: a resent
 		// piece acked sooner than a round trip after the resend came in on
@@ -1415,6 +1484,7 @@ func (q *sender) detectLocked(now time.Time) bool {
 			e.ok, e.buf, e.queued = false, nil, false
 			q.land(e)
 			q.gaveUp++
+			q.probing = false
 			continue
 		}
 		if e.queued {
@@ -1439,6 +1509,9 @@ func (q *sender) detectLocked(now time.Time) bool {
 			break
 		}
 		q.low++
+	}
+	for i := 0; i < len(q.lane) && !added && len(q.rtxQ) > 0; i++ {
+		added = q.probeDue(i, now) // it sleeps until woken
 	}
 	return added
 }
@@ -1546,6 +1619,10 @@ type reorderBuffer struct {
 	out     chan reorderOut
 	gapNext bool
 
+	heard     time.Time // when the run it follows was last heard
+	replaced  []uint32  // where the runs before that one stood, the latest last
+	onRestart func()    // called, with mu held, when the peer turns out restarted
+
 	delivered, skipped, late uint64
 	gaps                     [8]uint64 // runs of seqs jumped over on arrival: 1, 2-3, 4-7, ... 128+
 }
@@ -1558,6 +1635,15 @@ type reorderSlot struct {
 }
 
 const reorderWindow = txRingSize
+
+// staleRunFor is how long after it last heard the run it follows a receiver
+// still takes pieces of the runs before it for stragglers. It is longer than
+// the session's keepalive, so a live peer keeps them out even when idle.
+// maxReplacedRuns is how many of those runs it remembers.
+const (
+	staleRunFor     = 15 * time.Second
+	maxReplacedRuns = 8
+)
 
 // reorderOut is one in-order frame; gap says seqs were skipped just before it.
 type reorderOut struct {
@@ -1577,6 +1663,13 @@ func newReorderBuffer(deliver func([]byte, bool)) *reorderBuffer {
 
 func seqBefore(a, b uint32) bool { return int32(a-b) < 0 }
 
+// sameRun reports whether seq can belong to the run of the sender that stands
+// at next: each run starts at a random seq, so another one is nowhere near.
+func sameRun(seq, next uint32) bool {
+	d := int32(seq - next)
+	return d < 2*reorderWindow && d >= -reorderWindow
+}
+
 // push files piece seq; low is the sender's lowest unacknowledged seq.
 func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 	r.mu.Lock()
@@ -1586,11 +1679,27 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.started = true
 		r.startAt(seq, low)
 	}
-	r.gen++ // even a duplicate or a late piece: the sender should hear we have it
-	if d := int32(seq - r.next); d >= 2*reorderWindow || d < -reorderWindow {
-		// Nowhere near the window: the sender restarted (each run starts at
-		// a random seq). Start over at its new position.
+	if !sameRun(seq, r.next) {
+		if now.Sub(r.heard) < staleRunFor &&
+			slices.ContainsFunc(r.replaced, func(next uint32) bool { return sameRun(seq, next) }) {
+			// A straggler of a run the peer has replaced: still on its way
+			// when the new one began, or kept by the carrier and shown again.
+			// Going back to it would throw away what the new run has sent.
+			r.late++
+			return
+		}
+		// Nowhere near the window: the sender restarted. Start over at its
+		// new position.
 		r.resyncLocked(seq, low)
+	}
+	r.heard = now
+	r.gen++ // even a duplicate or a late piece: the sender should hear we have it
+	// Below low the sender keeps nothing any more: those pieces were acked, if
+	// not by us then by our previous run, or given up on. They will not come.
+	if d := int32(low - r.next); d > 0 && d < reorderWindow && !seqBefore(seq, low) {
+		for seqBefore(r.next, low) {
+			r.skipToLocked(r.lowestLocked(low))
+		}
 	}
 	if seqBefore(seq, r.next) {
 		r.late++
@@ -1626,7 +1735,14 @@ func (r *reorderBuffer) resyncLocked(seq, low uint32) {
 		r.ring[i] = reorderSlot{}
 	}
 	r.count, r.gapNext = 0, true
+	if len(r.replaced) == maxReplacedRuns {
+		r.replaced = slices.Delete(r.replaced, 0, 1)
+	}
+	r.replaced = append(r.replaced, r.next)
 	r.startAt(seq, low)
+	if r.onRestart != nil {
+		r.onRestart()
+	}
 }
 
 // startAt begins the stream at the sender's low mark, so pieces it sent

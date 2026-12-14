@@ -25,7 +25,9 @@ func TestBrakeKeepsTheRoomsUnderTheAddressLimit(t *testing.T) {
 			defer close(done)
 			expectInOrderCounting(t, client, n, 60*time.Second, &got)
 		}()
-		sendWindowed(t, exit, n, &got, done)
+		// A small window, as TCP would keep at such a rate: see
+		// TestAddressGateKeepsTheRoomsInsideTheWindow.
+		sendWindowedWin(t, exit, n, &got, done, 48<<10)
 		<-done
 		f.locked(func() { refused, relayed = f.refused, f.relayed })
 		return
@@ -68,7 +70,21 @@ func TestAddressGateKeepsTheRoomsInsideTheWindow(t *testing.T) {
 			defer close(done)
 			expectInOrderCounting(t, client, n, 90*time.Second, &got)
 		}()
-		sendWindowed(t, exit, n, &got, done)
+		// The gate holds this address to a rate well under the others', so the
+		// sender keeps a smaller window in flight, as TCP would: a fast-lane
+		// window would sit in the stripe's queue past CoDel's target and lose
+		// frames, which is the carrier's rate at work, not the gate misfiring.
+		window := int64(192 << 10)
+		if raceEnabled {
+			window = 64 << 10
+		}
+		if gated {
+			window = 48 << 10
+			if raceEnabled {
+				window = 32 << 10
+			}
+		}
+		sendWindowedWin(t, exit, n, &got, done, window)
 		<-done
 		f.locked(func() { refused = f.refused })
 		return

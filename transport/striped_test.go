@@ -239,6 +239,111 @@ func TestReorderBufferStartsAtSenderLow(t *testing.T) {
 	}
 }
 
+// Pieces of the run the sender has replaced - still on their way, or shown
+// again by the carrier - do not bring that run back: going back and forth threw
+// away what the new one had sent. Once the new run has been silent for long,
+// the old one counts again (another device with the same key).
+func TestReorderBufferIgnoresTheReplacedRun(t *testing.T) {
+	var mu sync.Mutex
+	var got []byte
+	restarts := 0
+	r := newReorderBuffer(func(b []byte, _ bool) { mu.Lock(); got = append(got, b[0]); mu.Unlock() })
+	r.onRestart = func() { restarts++ }
+	r.push(1_000_000, 1_000_000, []byte{1})
+	r.push(6, 5, []byte{3}) // a new run; its first piece is still to come
+	r.push(1_000_001, 1_000_000, []byte{9})
+	r.push(999_999, 999_990, []byte{9})
+	r.push(5, 5, []byte{2})
+	r.push(2_000_000, 2_000_000, []byte{4}) // a third one
+	r.push(1_000_002, 1_000_000, []byte{9}) // the first again
+	r.push(7, 5, []byte{9})                 // and the second
+	r.push(2_000_001, 2_000_000, []byte{5})
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	if string(got) != string([]byte{1, 2, 3, 4, 5}) || restarts != 2 {
+		t.Fatalf("got %v after %d restarts, want 1 2 3 4 5 after two", got, restarts)
+	}
+	mu.Unlock()
+	if _, _, late, _, _ := r.snapshot(); late != 4 {
+		t.Fatalf("late=%d, want the four stragglers", late)
+	}
+
+	r.mu.Lock()
+	r.heard = r.heard.Add(-staleRunFor)
+	r.mu.Unlock()
+	r.push(1_000_003, 1_000_003, []byte{6})
+	time.Sleep(20 * time.Millisecond)
+	mu.Lock()
+	defer mu.Unlock()
+	if string(got) != string([]byte{1, 2, 3, 4, 5, 6}) || restarts != 3 {
+		t.Fatalf("got %v after %d restarts: the old run is not heard again", got, restarts)
+	}
+	// Only so many runs are remembered.
+	for i := uint32(1); i <= 3*maxReplacedRuns; i++ {
+		r.push(i*10_000_000, i*10_000_000, []byte{7})
+	}
+	if n := len(r.replaced); n != maxReplacedRuns {
+		t.Fatalf("%d replaced runs remembered, want %d", n, maxReplacedRuns)
+	}
+}
+
+// A receiver that begins in the middle of the sender's run starts at its low
+// mark and may wait there for pieces acked to another receiver before it. The
+// next low mark above them says they will not come.
+func TestReorderBufferDoesNotWaitBelowTheLowMark(t *testing.T) {
+	var mu sync.Mutex
+	var got []byte
+	r := newReorderBuffer(func(b []byte, _ bool) { mu.Lock(); got = append(got, b[0]); mu.Unlock() })
+	check := func(want ...byte) {
+		t.Helper()
+		time.Sleep(20 * time.Millisecond)
+		mu.Lock()
+		defer mu.Unlock()
+		if string(got) != string(want) {
+			t.Fatalf("got %v, want %v", got, want)
+		}
+	}
+	r.push(20, 10, []byte{20})
+	r.push(12, 10, []byte{12})
+	check()
+	r.push(21, 18, []byte{21}) // 10 to 17 are settled, 18 and 19 are not
+	check(12)
+	r.push(22, 22, []byte{22})
+	check(12, 20, 21, 22)
+	r.push(11, 10, []byte{11}) // late
+	check(12, 20, 21, 22)
+}
+
+// When the peer restarts, what its previous run was owed is dropped: the new
+// receiver is told to start at the next piece, and the lanes are free for it.
+func TestSenderForgetsTheReplacedPeer(t *testing.T) {
+	var q sender
+	q.init()
+	now := time.Now()
+	q.lane[0].start(now)
+	q.lane[0].noPace, q.lane[0].winOn = true, true
+	for i := 0; i < 6; i++ {
+		q.enqueue([]byte{byte(i)})
+	}
+	if out := q.pull(0, 4, now); len(out) != 4 {
+		t.Fatalf("pulled %d", len(out))
+	}
+	q.detectLoss(now.Add(time.Minute / 10)) // some of them wait to be resent
+	q.setAck([]byte{stripeAckMagic})
+	q.forget()
+	if q.low != q.seq+1 || q.laneInflight(0) != 0 || len(q.rtxQ) != 0 || len(q.queue) != 0 || q.queueBytes != 0 || q.ack != nil {
+		t.Fatalf("low=%d seq=%d inflight=%d resends=%d queued=%d (%d bytes) ack=%v", q.low, q.seq, q.laneInflight(0), len(q.rtxQ), len(q.queue), q.queueBytes, q.ack)
+	}
+	q.enqueue([]byte("for the new one"))
+	out := q.pull(0, 4, now.Add(time.Second))
+	if len(out) != 1 {
+		t.Fatalf("pulled %d pieces, want only the new one", len(out))
+	}
+	if seq, low := binary.BigEndian.Uint32(out[0][1:5]), binary.BigEndian.Uint32(out[0][5:9]); seq != low {
+		t.Fatalf("piece %d tells the new receiver to start at %d", seq, low)
+	}
+}
+
 // A sender whose receiver is gone resends a piece for a while, then gives it
 // up and frees the window; its retry counter never wraps around.
 func TestSenderGivesUpOnAGoneReceiver(t *testing.T) {
@@ -267,6 +372,77 @@ func TestSenderGivesUpOnAGoneReceiver(t *testing.T) {
 	q.detectLoss(now.Add(giveUpAfter + 2*time.Second))
 	if q.low != q.seq+1 || q.gaveUp != 3 {
 		t.Fatalf("low=%d seq=%d gaveUp=%d: the stale pieces still hold the window", q.low, q.seq, q.gaveUp)
+	}
+}
+
+// Everything in flight is lost at once - the far end restarted, or the carrier
+// was away - and the lanes' windows are full of it. The lanes still ask in turn
+// with a piece each, ever more rarely, and the first answer lets the rest go
+// out again. Before, nothing left until the pieces were given up on, 13 s on
+// cups.
+func TestSenderAsksPastALostWindow(t *testing.T) {
+	const lanes = 8
+	var q sender
+	q.init()
+	q.giveUp = time.Minute
+	now := time.Now()
+	for i := range q.lane { // as SetOptions does, the lanes not in use too
+		q.lane[i].noPace, q.lane[i].winOn = true, true
+	}
+	ack := func(ps [][]byte) {
+		var r reorderBuffer
+		r.ring, r.out = make([]reorderSlot, reorderWindow), make(chan reorderOut, 8192)
+		for _, p := range ps {
+			r.push(binary.BigEndian.Uint32(p[1:5]), binary.BigEndian.Uint32(p[5:9]), p[stripeHeader:])
+		}
+		q.onAck(r.ackFrame(), now)
+	}
+	for i := range 2000 {
+		q.enqueue([]byte{byte(i), byte(i >> 8)})
+	}
+	var ps [][]byte
+	for i := range lanes { // the lanes work
+		ps = append(ps, q.pull(i, 4, now)...)
+	}
+	now = now.Add(100 * time.Millisecond)
+	ack(ps)
+	for i := range lanes { // and then a whole window of each is lost
+		for len(q.pull(i, 4, now)) > 0 {
+		}
+	}
+
+	lost, rto := now, q.rto()
+	var asked [][]byte
+	var last int
+	used := map[int]bool{}
+	at := rto // when the next one is due
+	woken := 0
+	for ; now.Sub(lost) < 20*rto; now = now.Add(time.Millisecond) {
+		if !q.detectLoss(now) {
+			continue
+		}
+		woken++
+		silence := now.Sub(lost)
+		for range 3 { // a lane pulls again as soon as it has sent
+			for i := range lanes {
+				ps := q.pull(i, 4, now)
+				if len(ps) == 0 {
+					continue
+				}
+				if len(ps) > 1 || silence < at || silence > at+5*time.Millisecond {
+					t.Fatalf("%d pieces after %s of silence, want one at %s", len(ps), silence, at)
+				}
+				at = silence * 8 / 7
+				asked, last, used[i] = append(asked, ps...), i, true
+			}
+		}
+	}
+	if len(asked) < 20 || len(used) < lanes/2 || woken > 3*len(asked) {
+		t.Fatalf("asked %d times on %d lanes, woken %d times", len(asked), len(used), woken)
+	}
+	ack(asked[len(asked)-1:])
+	if n := len(q.pull(last, 20, now)); n != 20 {
+		t.Fatalf("the far end answered, yet only %d pieces of 20 go out", n)
 	}
 }
 

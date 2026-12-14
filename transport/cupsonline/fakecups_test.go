@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/sergi/go-diff/diffmatchpatch"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
 )
@@ -33,16 +34,29 @@ type fakeCups struct {
 	pageHits  map[string]int
 	failPages map[string]int // room -> page loads still to fail with 502
 	failJoins bool           // every existing room's page fails with 502; creating still works
+	// refusePages, unless 0, is what every page load is answered with, as
+	// cups.online answers an address that loads too many: 403.
+	refusePages int
+	pages       []time.Time // when pages were asked for, the refused ones too
 	// redirectGone makes a closed room's page hand out a brand-new room, the
 	// way cups does, instead of a 404.
 	redirectGone bool
 	// pack sends a ping and the push in one frame, one per line.
 	pack bool
 	// stall makes page loads hang until it's closed, like a dead network.
-	stall      chan struct{}
-	created    int
-	maxCursors int
-	// dropEvery > 0 swallows every dropEvery-th cursor update instead of
+	stall     chan struct{}
+	created   int
+	maxDocLen int
+	// docs and vers are each room's shared document and its monotonic version,
+	// the state shared_editor_change_code patches and code_update broadcasts.
+	docs map[string]string
+	vers map[string]int64
+	dmp  *diffmatchpatch.DiffMatchPatch
+	// replyFirst answers the writer before the room hears of the write.
+	// cups.online does it the other way round: the writer mostly sees its own
+	// code_update first (2026-12-14, what a live node's journal shows).
+	replyFirst bool
+	// dropEvery > 0 swallows every dropEvery-th code update instead of
 	// relaying it, as the real server does to a room sending near its limit.
 	dropEvery int
 	relayed   int
@@ -59,6 +73,7 @@ type fakeCups struct {
 	limitN      int
 	limitWindow time.Duration
 	limitTimes  []time.Time
+	asked       int // shared_editor_room_info RPCs, the refused ones too
 }
 
 // overLimit spends one RPC from the address's budget; true when there is none.
@@ -115,6 +130,9 @@ func newFakeCups(t *testing.T) *fakeCups {
 		conns:     map[*fakeConn]bool{},
 		pageHits:  map[string]int{},
 		failPages: map[string]int{},
+		docs:      map[string]string{},
+		vers:      map[string]int64{},
+		dmp:       diffmatchpatch.New(),
 	}
 	// These tests drive the round-robin wire; stripe_test.go turns the
 	// stripe back on for its own.
@@ -158,6 +176,11 @@ func (f *fakeCups) page(w http.ResponseWriter, r *http.Request) {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.pages = append(f.pages, time.Now())
+	if f.refusePages != 0 {
+		http.Error(w, "refused", f.refusePages)
+		return
+	}
 
 	user := ""
 	if c, err := r.Cookie("sessionid"); err == nil {
@@ -246,10 +269,7 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			RPC *struct {
 				Method string `json:"method"`
 				Data   struct {
-					Cursors []struct {
-						Row    json.Number `json:"row"`
-						Column json.Number `json:"column"`
-					} `json:"cursors"`
+					Diff string `json:"diff"`
 					Room string `json:"room"`
 					User string `json:"user"`
 				} `json:"data"`
@@ -278,50 +298,76 @@ func (f *fakeCups) centrifugo(w http.ResponseWriter, r *http.Request) {
 			}
 			c.send(fmt.Sprintf(`{"id":%d,"subscribe":{}}`, cmd.ID))
 		case cmd.RPC != nil:
-			if cmd.RPC.Method == "shared_editor_change_cursors" && f.overLimit() {
+			d := cmd.RPC.Data
+			info := cmd.RPC.Method == "shared_editor_room_info"
+			if info {
+				f.locked(func() { f.asked++ })
+			}
+			// The limit is on whatever the address asks: reading the document
+			// on the way into a room is refused as well (live, 2026-12-14).
+			if (info || cmd.RPC.Method == "shared_editor_change_code") && f.overLimit() {
 				c.send(fmt.Sprintf(`{"id":%d,"error":{"code":429,"message":"Превышено допустимое число отправок запроса."}}`, cmd.ID))
 				continue
 			}
-			c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
-			if d := cmd.RPC.Data; cmd.RPC.Method == "shared_editor_change_cursors" && len(d.Cursors) > 0 {
-				// Model the real server: a non-numeric row/column is rejected,
-				// anything else is relayed verbatim and in order.
-				cursors := make([]any, len(d.Cursors))
-				for i, cur := range d.Cursors {
-					row, errR := cur.Row.Int64()
-					col, errC := cur.Column.Int64()
-					if errR != nil || errC != nil {
-						c.send(fmt.Sprintf(`{"id":%d,"error":{"code":400,"message":"column must be a number"}}`, cmd.ID))
-						cursors = nil
-						break
-					}
-					cursors[i] = map[string]any{"row": row, "column": col}
+			switch cmd.RPC.Method {
+			case "shared_editor_room_info":
+				f.mu.Lock()
+				code, ver := f.docs[d.Room], f.vers[d.Room]
+				f.mu.Unlock()
+				c.send(rpcReply(cmd.ID, d.Room, code, ver))
+			case "shared_editor_change_code":
+				// Apply the diff-match-patch patch to the room's document,
+				// exactly as the real server does, bump the version, then
+				// broadcast the result to the whole room and answer with it.
+				f.mu.Lock()
+				cur := f.docs[d.Room]
+				newDoc := cur
+				if patches, err := f.dmp.PatchFromText(d.Diff); err == nil {
+					newDoc, _ = f.dmp.PatchApply(patches, cur)
 				}
-				if cursors != nil {
-					f.relay(d.Room, d.User, cursors)
+				f.docs[d.Room] = newDoc
+				f.vers[d.Room]++
+				ver := f.vers[d.Room]
+				f.maxDocLen = max(f.maxDocLen, len(newDoc))
+				f.mu.Unlock()
+				if f.replyFirst {
+					c.send(rpcReply(cmd.ID, d.Room, newDoc, ver))
+					f.relayCode(d.Room, newDoc, ver)
+				} else {
+					f.relayCode(d.Room, newDoc, ver)
+					c.send(rpcReply(cmd.ID, d.Room, newDoc, ver))
 				}
+			default:
+				// ping and anything else: a bare ok.
+				c.send(fmt.Sprintf(`{"id":%d,"rpc":{}}`, cmd.ID))
 			}
 		}
 	}
 }
 
-// relay hands a cursor update to everyone in the room, the sender included,
-// the way Centrifugo does.
-func (f *fakeCups) relay(room, user string, cursors []any) {
+// rpcReply is a change_code / room_info reply carrying the room's document.
+func rpcReply(id int, room, code string, ver int64) string {
+	data, _ := json.Marshal(map[string]any{"uuid": room, "code": code, "version": ver})
+	return fmt.Sprintf(`{"id":%d,"rpc":{"data":%s}}`, id, data)
+}
+
+// relayCode broadcasts a code_update to everyone in the room, the sender
+// included, the way Centrifugo does.
+func (f *fakeCups) relayCode(room, code string, ver int64) {
 	push, _ := json.Marshal(map[string]any{"push": map[string]any{
 		"channel": "$shared_editor:room-" + room,
 		"pub": map[string]any{"data": map[string]any{
-			"type": "cursors_update",
+			"type": "code_update",
 			"payload": map[string]any{
-				"user_uuid": user,
-				"cursors":   cursors,
+				"uuid":    room,
+				"code":    code,
+				"version": ver,
 			},
 		}},
 	}})
 	msg := string(push)
 
 	f.mu.Lock()
-	f.maxCursors = max(f.maxCursors, len(cursors))
 	f.relayed++
 	if f.dropEvery > 0 && f.relayed%f.dropEvery == 0 {
 		f.mu.Unlock()
@@ -392,10 +438,16 @@ func fastConfig() CupsonlineConfig {
 	c.ReconnectMaxDelay = 200 * time.Millisecond
 	c.RoomGoneRetryMin = 300 * time.Millisecond
 	c.RoomGoneRetryMax = 300 * time.Millisecond
+	c.LimitPauseMin = 200 * time.Millisecond
+	c.LimitPauseMax = 400 * time.Millisecond
+	c.LimitPauseMaxClient = 400 * time.Millisecond
+	c.LimitPauseStep = 20 * time.Millisecond
+	c.EnterRate = 0 // all at once (TestExitsEnterInTurn sets it)
 	c.WSHandshakeTimeout = 2 * time.Second
 	c.StatsInterval = time.Hour
 	c.SendInterval = 0 // no throttling against the in-process fake
 	c.AddrRate = 0     // nor the address's budget (its own test sets it)
+	c.AddrGateFile = ""
 	return c
 }
 
@@ -525,7 +577,11 @@ func expectSet(t *testing.T, p *peer, want [][]byte) {
 		got := next(t, p)
 		k := string(got)
 		if remaining[k] == 0 {
-			t.Fatalf("unexpected or duplicate payload of %d bytes", len(got))
+			head := got
+			if len(head) > 6 {
+				head = head[:6]
+			}
+			t.Fatalf("unexpected or duplicate payload of %d bytes, head=%x", len(got), head)
 		}
 		remaining[k]--
 	}
@@ -721,7 +777,9 @@ func TestClientWithoutReachableRoomsFails(t *testing.T) {
 	}
 }
 
-func TestBatchesStayUnderCursorLimit(t *testing.T) {
+// The shared document a room carries data in must stay bounded: change_code
+// replaces a slot, it does not append, so 200 messages must not grow it.
+func TestDocumentStaysBoundedUnderLoad(t *testing.T) {
 	f := newFakeCups(t)
 	cfg := fastConfig()
 	exit, client := startPair(t, cfg)
@@ -737,8 +795,10 @@ func TestBatchesStayUnderCursorLimit(t *testing.T) {
 	}
 	expectSet(t, exit, want)
 	f.locked(func() {
-		if f.maxCursors > cfg.MaxCursors {
-			t.Fatalf("%d cursors in one message, limit %d", f.maxCursors, cfg.MaxCursors)
+		// Two slots, each at most one message base64-encoded (~4/3), plus the
+		// separator; nowhere near the 200*7000 an appending wire would reach.
+		if limit := 4 * cfg.MaxMessageData; f.maxDocLen > limit {
+			t.Fatalf("document grew to %d bytes over 200 messages, want it bounded under %d", f.maxDocLen, limit)
 		}
 	})
 	if err := client.Send(make([]byte, cfg.MaxPayloadBytes+1)); err == nil {
@@ -773,8 +833,8 @@ func TestLargePacketsSplitAndReassemble(t *testing.T) {
 	// they may arrive in a different order, so check the set, not the order.
 	expectSet(t, exit, want)
 	f.locked(func() {
-		if f.maxCursors > cfg.MaxCursors {
-			t.Fatalf("%d cursors in one message, over the %d limit", f.maxCursors, cfg.MaxCursors)
+		if limit := 4 * cfg.MaxMessageData; f.maxDocLen > limit {
+			t.Fatalf("document grew to %d bytes, want it bounded under %d", f.maxDocLen, limit)
 		}
 	})
 }
