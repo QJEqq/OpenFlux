@@ -17,6 +17,7 @@ on InfinityFree - is [`deploy/phpbox/README.md`](../deploy/phpbox/README.md).
 
 ```bash
 # the client, as SOCKS5 and HTTP proxies, or as the system's full tunnel (utun/Wintun)
+# (cups.online no longer accepts the cursor messages this mode sends: use mailru)
 ./openflux --role=client --mode=stream --transport=cupsonline \
     --url "https://interview.cups.online/live-coding/?room=<uuid>" --socks5 127.0.0.1:1080 --http-proxy 127.0.0.1:1081
 sudo ./openflux --role=client --mode=stream --inbound=tun --transport=mailru --url "https://cloud.mail.ru/public/..."

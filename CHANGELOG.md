@@ -3,6 +3,85 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [0.17.1-avaca.1] - 2026-12-14 (QJEqq/OpenFlux)
+
+**Коротко по-русски.** Первый выпуск форка: ядро, на котором работают Android-клиент
+[Avaca](https://github.com/QJEqq/avaca) и панель [Supwave](https://github.com/QJEqq/supwave). Основа - OpenFlux 0.17.1.
+Нода теперь живёт в одном Docker-контейнере и управляется панелью, доски убирают за собой, Cups, Mail.ru и Авито
+держатся в пределах своих сервисов, а подключение можно отменить. **Обновляй клиент и ноду вместе:** у Cups новый формат
+сообщений, со старой сборкой он не работает. Авито сейчас не работает совсем: сервис перестал создавать комнаты без
+входа.
+
+The first release of the fork behind the Android client Avaca and the Supwave panel, on top of OpenFlux 0.17.1.
+**Update the client and the node together:** Cups has a new message format. Avito does not work at the moment, the
+service no longer creates rooms without a sign-in.
+
+### Added
+
+- **`ofnode`, a node agent in Docker** (`cmd/ofnode`, `deploy/ofnode`). A server runs one container; a panel lists, applies
+  and removes its channels over HTTPS instead of SSH. Every channel is a supervised core that comes back with the
+  container. The panel can send a new core (`PUT /core`): all channels move onto it, and back if one does not come up.
+  `GET /channels` shows traffic, carriers, CPU and memory, `GET /channels/{name}/log` the last 200 lines of a channel.
+  A channel may go without an open port (`no_direct`).
+- **`oflink`** (`cmd/oflink`) makes a channel's `openflux://` link from the command line, with the carriers' priorities and, if
+  asked, without `direct`.
+- **`mobile`: the core as a local SOCKS5 for an Android app** (`StartSocksLinkAuth`, with a login), and a start that can be
+  cancelled (`CancelStart`). `Stop` waits for the carriers for a second at most: leaving a server that never answers took
+  20 s, now it takes a fraction of one.
+- **The node wizard makes a Yandex board or a Volga document** on the operator's account.
+- **A session goes around a carrier that is refused for now** (`transport.SendBlocker`) and takes it back afterwards.
+- `OPENFLUX_BOARDS_PROXY`, `OPENFLUX_BOARDS_RATE` and `OPENFLUX_BOARDS_BURST` for boards; `CUPS_ENTER_RATE` for Cups.
+
+### Changed
+
+- **Cups: the data rides in the room's shared text,** one half written by the exit, the other by the client; cups.online no
+  longer accepts it in cursor positions. Older builds, `js/cupsonline.js` and `deploy/phpbox/cupsexit.php` do not understand
+  the new format.
+- **Cups waits when the site asks to.** A refusal (429, or 403 for a page) is no longer taken for a closed room. All the cores
+  of a host wait together, longer after each refusal, and then one of them asks. On a local stand eight restarted
+  channels asked 6 times in 30 s of refusals, 320 times before. Their saved rooms are kept and come back by themselves,
+  one a second after the first eight.
+- **Boards: at most 25 events a second** (60 before), a burst of 40, and a hard brake when the service refuses. A deleted
+  board is looked at again after 1 to 15 minutes instead of every few seconds. Between two new builds each side rewrites a
+  few text blocks of its own instead of adding an object for every packet.
+- **Mail.ru: a connection is replaced before it runs out** of what the editor lets it send, by a standby dialled ahead.
+
+### Fixed
+
+- **Boards: joining timed out on a board in use for some days,** because packets nobody had picked up stayed on it (44 MB
+  after a week). They are removed, and the join no longer waits for a copy of the whole board.
+- **Cups: a tunnel that came back only after 10 to 30 s, or not at all, once one side was restarted.** What was meant for the
+  side's previous run is dropped at once, and a lane whose window is full of lost pieces asks with one of them. On a local
+  stand the tunnel is back in under 2 s.
+- **A handshake that hung when the exit's first answer was lost:** the exit answers a repeated `hello` again.
+- **`l3` on a node with `ufw`:** clients connected but nothing loaded.
+- **Yandex: a sign-in that only has to be refreshed** is no longer taken for a login wall.
+- **Avito: ping, message size and refusals** as the service wants them, for rooms that are still open.
+
+### Known
+
+- Tested on Linux nodes and on one Android phone. On the live cups.online the new format has been tried only briefly, and
+  the waiting after a refusal only on a local stand.
+- The tests of `js/cupsonline.js` against the native Cups transport are skipped: the script carries the official signature and
+  can only change together with it.
+
+## [0.17.1] / node-v1.7.3 - 2026-10-29 (OpenFluxTeam/OpenFlux)
+
+node-install.sh still installs **node-v1.7.3** (the binary is unchanged). A micro-release off the
+nightly line that pins a measured throughput default for the real-time media carrier before anything
+else moves it.
+
+### Changed
+
+- **The real-time media carrier asks the SFU for a full-stream slot by default.** The old slot default
+  told the SFU it was rendering into a thumbnail, so the SFU happily capped the forwarded bitrate at a
+  few hundred Kbps per lane regardless of what the publisher was sending. Measured in the same room
+  on 2026-10-28: single-stream 0.45 MB/s at the old default and 1.15 MB/s at 1920×1080, a 2.44x win
+  with no downside for a pure tunnel (we render nothing). The user confirmed 1.4 MB/s on-device
+  through the carrier. The first two slots - the ones the SFU actually forwards our stream to - now
+  request 1920×1080 so we take up to the ~2 Mbps per-slot cap. The trailing slots stay small
+  (idle-slot hints). `TELEMOST_SLOT_W`/`TELEMOST_SLOT_H` still override this for custom benches.
+
 ## [0.17.0] / node-v1.7.3 - 2026-10-28 (OpenFluxTeam/OpenFlux)
 
 node-install.sh still installs **node-v1.7.3** (the binary is unchanged). This release continues the

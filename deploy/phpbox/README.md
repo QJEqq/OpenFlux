@@ -50,6 +50,10 @@ Wrap the carrier with the core's encryption before any real use.
 
 ## cupsexit.php — the cups path (for the censored client)
 
+> Since December 2026 cups.online accepts one cursor message from a program and
+> refuses the rest, so this path does not work at the moment. The native
+> `transport/cupsonline` has moved to the room's shared text; this exit has not.
+
 When the client can only reach cups.online (not the PHP host directly), use
 `cupsexit.php` instead of `phpbox.php`. It joins the **same cups room** as the
 client and relays the stream mux there:
@@ -59,8 +63,9 @@ client (--mode=stream, --transport=cupsonline, --url <room>)
       ->  cups.online room  ->  cupsexit.php  ->  dst
 ```
 
-`cupsexit.php` is a cups participant (same auth + Centrifuge WS + cursor
-encoding as `transport/cupsonline`) plus the mux demux and `fsockopen(dst)`.
+`cupsexit.php` is a cups participant (same auth and Centrifuge WS as
+`transport/cupsonline`, its former cursor encoding) plus the mux demux and
+`fsockopen(dst)`.
 It carries no IP packets and runs no gVisor.
 
 Run (open in a browser so the host's bot check passes; keep re-opening or

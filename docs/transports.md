@@ -13,7 +13,7 @@ engine for writing more without touching Go at all - see
 | `vyandex` | Yandex Volga (HTTP relay + WS) | Can use a Netscape `cookies.txt` with a logged-in session (`--yandex-cookies-file`). |
 | `boards` | Yandex Board (WebSocket) | |
 | `oneme` | MAX/OneMe (WebRTC DataChannel) | Needs `--maxToken` / `--maxUid`; cannot be shared via a link (the token belongs to one account). |
-| `cupsonline` | Cups.online (Centrifugo rooms) | The exit prints a base64 room list; pass it to the client via `--url`. |
+| `cupsonline` | Cups.online (Centrifugo rooms) | The exit prints a base64 room list; pass it to the client via `--url`. See [below](#cupsonline). |
 | `mailru` | Mail.ru Docs (WebSocket) | Accepts a bare weblink (`AbCdEfGh1/IjKlMnOp2`) or a full `https://cloud.mail.ru/public/...` URL. |
 | `direct` | Plain TCP to the exit | Sessions only; needs the exit's port reachable from the client. |
 | `script` | Signed JS (goja) transport | Sessions only (needs `--encryption-key-file`); see [scripted-transports.md](scripted-transports.md). |
@@ -37,6 +37,28 @@ engine for writing more without touching Go at all - see
 ./openflux --role=exit --mode=l3 --transport=mailru \
     --url="YOUR_MAILRU_PUBLIC_LINK" --debug
 ```
+
+### Cups.online
+
+A room's shared text carries the data: the exit writes one half of it, the client
+the other. The format is new in 0.17.1-avaca.1 and both sides need it.
+`transport/script/js/cupsonline.js` and `deploy/phpbox/cupsexit.php` still send
+cursor positions, which the site no longer accepts.
+
+The site limits the requests of one address. The cores of a host share that
+budget through small files in the temp directory:
+
+- **Messages:** a burst of 300, then 18 a second (`CUPS_ADDR_BURST`,
+  `CUPS_ADDR_RATE`; 0 turns it off).
+- **Entering saved rooms:** every exit has its first room at once. Of all rooms the
+  host's exits enter 8 at once, then one a second (`CUPS_ENTER_RATE`; 0 for all at
+  once).
+- **After a refusal** (429, or 403 for a room's page) nobody on the host asks for
+  10 s. The wait grows with each refusal, up to 30 minutes for an exit and a minute
+  for a client, and is over once a request is taken. The saved rooms are kept, so
+  the link stays the same.
+
+`OPENFLUX_CUPS_GATE_FILE` moves the files; `off` makes each core count for itself.
 
 ## Codec
 

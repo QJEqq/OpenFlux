@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="../../releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/OpenFluxTeam/OpenFlux?display_name=tag&color=4F7CFF"></a>
+  <a href="../../releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/QJEqq/OpenFlux?display_name=tag&color=4F7CFF"></a>
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Go" src="https://img.shields.io/badge/core-Go-00ADD8">
 </p>
@@ -29,6 +29,41 @@
 Network stack research tool. IPv4 TCP/UDP tunnel with pluggable transports
 (including a signed JS scripting engine for writing new ones), a batched +
 zstd codec, and two exit-node backends (L3 raw forward / L4 gVisor proxy).
+
+## About this fork
+
+The core behind the Android client [Avaca](https://github.com/QJEqq/avaca) and the
+[Supwave](https://github.com/QJEqq/supwave) panel. It is OpenFlux 0.17.1 with
+everything that could do still in place, under the same GPL-3.0.
+
+What it adds:
+
+- **A node agent, `ofnode`.** A server runs one Docker container; a panel creates and
+  removes its channels over HTTPS, without SSH. The panel also sends the node a new
+  core and shows each channel's traffic and log.
+- **Boards are kept clean.** Packets used to pile up on a board: 44 MB in a week, and
+  joining it timed out. Leftovers are now removed, events are sent more slowly, and a
+  channel waits after the service refuses it.
+- **Cups, Mail.ru and Avito know their services' limits.** After a refusal the core
+  waits while the traffic takes another transport. For Cups all the channels of a
+  server share one such wait.
+- **A connection attempt can be cancelled** (`mobile`), and stopping does not wait for
+  a stuck transport. The local SOCKS5 for an app can ask for a password.
+- **`oflink`** makes a channel's link from the command line.
+
+Before you use it:
+
+- **Update the client and the node together.** Cups has a new message format, and an old
+  and a new build do not understand each other. The JS and PHP versions of Cups are
+  still on the old one, which the site no longer accepts.
+- **Cups is a spare transport.** It is less tested than boards, and the site limits the
+  requests of one address.
+- **Avito does not work at the moment:** the service no longer creates rooms without a
+  sign-in.
+
+Builds are in [Releases](../../releases), the node is the Docker image
+`trueheck/openflux-node` (the panel installs it, see [deploy/ofnode](deploy/ofnode)), and
+the changes are listed in [CHANGELOG.md](CHANGELOG.md).
 
 # Disclaimer
 
