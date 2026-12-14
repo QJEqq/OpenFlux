@@ -45,3 +45,10 @@ pierrec/lz4
 https://github.com/pierrec/lz4
 Copyright (c) 2015, Pierre Curto.
 Licensed under the BSD 2-Clause License.
+
+------------------------------------------------------------------------------
+sergi/go-diff
+https://github.com/sergi/go-diff
+Copyright (c) 2012-2016 The go-diff Authors. All rights reserved.
+Licensed under the MIT License. A Go version of Google's Diff, Match and
+Patch, Copyright (c) 2006 Google Inc., Apache License, Version 2.0.
