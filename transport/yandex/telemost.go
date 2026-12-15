@@ -8,6 +8,7 @@ package yandex
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -76,6 +77,7 @@ type TelemostTransport struct {
 	httpClient    *http.Client
 
 	roomID           string
+	peerMu           sync.RWMutex // guards peerID: a rejoin changes it while the group reads it
 	peerID           string
 	lane             *stripeLane // non-nil when part of a telemost group
 	participantID    string
@@ -89,6 +91,7 @@ type TelemostTransport struct {
 	conn     *websocket.Conn
 	connMu   sync.RWMutex
 	wsSendMu sync.Mutex
+	backoff  func(attempt int) time.Duration // the wait before a reconnect
 
 	// Two PeerConnections: Telemost uses SEPARATE offer/answer.
 	publisherPC  *webrtc.PeerConnection
@@ -266,6 +269,7 @@ func NewTelemostTransport(cookies, conferenceURL string, isExitNode bool, config
 		writeQueue:       make(chan []byte, config.MaxQueueSize),
 		clientInstanceID: uuid.New().String(),
 		idempotencyKey:   uuid.New().String(),
+		backoff:          reconnectBackoff,
 		batchSize:        1,
 		batchTimeout:     1 * time.Microsecond,
 		batchMaxBytes:    2000,
@@ -291,6 +295,9 @@ func (t *TelemostTransport) Start() error {
 }
 
 func (t *TelemostTransport) Stop() error {
+	if t.lane != nil {
+		t.lane.group.stop() // lanes of a group stop together
+	}
 	t.connMu.Lock()
 	if t.conn != nil {
 		_ = t.conn.Close()
@@ -307,7 +314,24 @@ func (t *TelemostTransport) Stop() error {
 	return t.BaseTransport.Stop()
 }
 
+// telemostStatusError is an answer of the conferences API that is not a success.
+type telemostStatusError struct {
+	status int
+	body   string
+}
+
+func (e *telemostStatusError) Error() string {
+	return fmt.Sprintf("API returned status %d: %s", e.status, shortStr(e.body, 200))
+}
+
 func (t *TelemostTransport) getConnectionInfo() error {
+	return t.connectionInfo(context.Background())
+}
+
+// connectionInfo joins the conference as a guest or, without a conference
+// link, creates one on the account of the cookies, and keeps what the media
+// server wants to hear from this participant.
+func (t *TelemostTransport) connectionInfo(ctx context.Context) error {
 	client := t.httpClient
 	if client == nil {
 		client = &http.Client{Timeout: 15 * time.Second}
@@ -325,7 +349,7 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	if method == "POST" {
 		reqBody = bytes.NewBufferString("{}")
 	}
-	req, err := http.NewRequest(method, apiURL, reqBody)
+	req, err := http.NewRequestWithContext(ctx, method, apiURL, reqBody)
 	if err != nil {
 		return err
 	}
@@ -335,7 +359,9 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	req.Header.Set("Connection", "keep-alive")
 	if method == "POST" {
 		req.Header.Set("Cookie", t.cookies)
-		// the api selects the account from its session cookies. session_id is an opaque credential, not an account uid, passing it as x-uid. makes an otherwise authenticated create request return 401.
+		// The API takes the account from its session cookies. Session_id is an
+		// opaque credential, not an account uid: passed as X-Uid it makes a
+		// create request that is otherwise signed in answer 401.
 	}
 	req.Header.Set("Origin", "https://telemost.yandex.ru")
 	req.Header.Set("Referer", "https://telemost.yandex.ru/")
@@ -358,14 +384,16 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	bodyBytes, _ := io.ReadAll(resp.Body)
 	utils.Debugf("[Telemost] HTTP %d (%d bytes)", resp.StatusCode, len(bodyBytes))
 	if resp.StatusCode != 200 && resp.StatusCode != 201 {
-		return fmt.Errorf("API returned status %d: %s", resp.StatusCode, string(bodyBytes))
+		return &telemostStatusError{status: resp.StatusCode, body: string(bodyBytes)}
 	}
 	var connResp TelemostConnectionResponse
 	if err := json.Unmarshal(bodyBytes, &connResp); err != nil {
 		return fmt.Errorf("parse connection response: %w", err)
 	}
 	t.roomID = connResp.RoomID
+	t.peerMu.Lock()
 	t.peerID = connResp.PeerID
+	t.peerMu.Unlock()
 	t.credentials = connResp.Credentials
 	t.sessionID = connResp.SessionID
 	t.peerSessionID = connResp.PeerSessionID
@@ -377,8 +405,8 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	} else {
 		return fmt.Errorf("no media_server_url in response")
 	}
-	t.participantID = t.peerID
-	utils.Debugf("[Telemost] joined: room=%s peer=%s media=%s", t.roomID, t.peerID, t.mediaServerURL)
+	t.participantID = connResp.PeerID
+	utils.Debugf("[Telemost] joined: room=%s peer=%s media=%s", t.roomID, t.participantID, t.mediaServerURL)
 	return nil
 }
 
@@ -439,6 +467,14 @@ func (t *TelemostTransport) connectWS(attempt int) {
 	}()
 }
 
+// telemostRejoinAfter is how many sockets in a row may fail with the same
+// credentials before the lane joins the conference again. The server does not
+// always say that it has forgotten a participant, and a lane that keeps coming
+// back with dead credentials would never carry anything again.
+const telemostRejoinAfter = 3
+
+// telemostNeedsRejoin tells the close that rejects the participant itself: its
+// credentials are no good any more.
 func telemostNeedsRejoin(err error) bool {
 	var closeErr *websocket.CloseError
 	return errors.As(err, &closeErr) && closeErr.Code == 4000 && closeErr.Text == "TIE-0003"
@@ -446,7 +482,7 @@ func telemostNeedsRejoin(err error) bool {
 
 func (t *TelemostTransport) scheduleReconnect(attempt int, rejoin bool) {
 	for next := attempt + 1; t.IsRunning() && next < t.GetConfig().MaxReconnectAttempts; next++ {
-		d := reconnectBackoff(next)
+		d := t.backoff(next)
 		utils.Debugf("[Telemost] reconnect in %v (attempt %d)", d, next)
 		select {
 		case <-time.After(d):
@@ -457,9 +493,10 @@ func (t *TelemostTransport) scheduleReconnect(attempt int, rejoin bool) {
 			return
 		}
 		t.stats.Reconnects.Add(1)
-		// The media endpoint rejected this participant. Join the same
-		// conference again before opening another socket with its credentials.
-		if rejoin {
+		// The media endpoint rejected this participant, or does not take it
+		// any more. Join the same conference again before opening another
+		// socket.
+		if rejoin || next >= telemostRejoinAfter {
 			if err := t.getConnectionInfo(); err != nil {
 				utils.Debugf("[Telemost] rejoin failed: %v", err)
 				continue

@@ -7,9 +7,20 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 **Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
 старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
+Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя. **У Телемоста формат кадров новый:**
+клиент и ноду обновляй вместе.
 
 ### Fixed
 
+- **Telemost: the fixes of OpenFluxTeam/OpenFlux 0.18** (damnurmum, Meepo, p1neappleXpress). A conference is created with the
+  account's cookies alone, it used to answer 401. A lane that the media server rejects joins again. VP8 inter-frames and
+  several packets to a frame, a publish clock of 100 frames a second. The node and the client need the same frames: update
+  both.
+- **Telemost comes back after an outage.** With every lane down for a minute the carrier closed itself, and nothing in a
+  session opened it again: a node kept its channel without Telemost until it was restarted. Now the lanes keep trying, and
+  one that has failed three times in a row joins the conference anew instead of coming back with dead credentials.
+- **Telemost: no goroutine is left behind after a disconnect.** Each connect of an app left one running, and with it the
+  lanes it looked after.
 - **Cups: the client's writes are no longer lost.** The client writes the second half of a room's text. It named the place
   of its write from the last text it had seen, and the site did not find it once the exit had made the first half longer or
   shorter by some 500 characters. On the bench a sixth to a quarter of the writes was lost and waited for a resend. The

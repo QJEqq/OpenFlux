@@ -31,19 +31,33 @@ import (
 // is also a transport.LaneSource, so the stripe can grow it later.
 func NewTelemostGroup(cookies, conferenceURL string, n int, isExitNode bool, config transport.TransportConfig) *TelemostGroup {
 	g := &TelemostGroup{cookies: cookies, url: conferenceURL, isExit: isExitNode, config: config,
-		id: uuid.New().String()[:8], start: time.Now().UnixMilli()}
+		id: uuid.New().String()[:8], start: time.Now().UnixMilli(), done: make(chan struct{})}
 	for i := 0; i < n; i++ {
 		g.newLane()
 	}
-	// Peers become eligible for growth only after peerSettle, which no
-	// description event announces - re-evaluate on a clock as well.
-	go func() {
-		for range time.Tick(2 * time.Second) {
-			g.recompute()
-		}
-	}()
+	go g.clock()
 	return g
 }
+
+// clock re-evaluates the lanes' peers every 2 s until the lanes are stopped:
+// peers become eligible for growth only after peerSettle, which no description
+// event announces.
+func (g *TelemostGroup) clock() {
+	t := time.NewTicker(2 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-g.done:
+			return
+		case <-t.C:
+			g.recompute()
+		}
+	}
+}
+
+// stop ends the group's clock. An app makes a new group on every connect: a
+// clock that outlives its lanes would keep each of them in memory.
+func (g *TelemostGroup) stop() { g.stopOnce.Do(func() { close(g.done) }) }
 
 // TelemostGroup is the set of lanes (participants) one node runs in a room.
 type TelemostGroup struct {
@@ -59,6 +73,9 @@ type TelemostGroup struct {
 
 	id    string // this run of the group, in every lane's tag
 	start int64  // when it started (unix ms), to tell the newest run
+
+	done     chan struct{} // closed by stop
+	stopOnce sync.Once
 }
 
 // laneTag names a lane in its participant description: role, the group (one
@@ -254,8 +271,8 @@ func (g *TelemostGroup) recompute() {
 	g.mu.Lock()
 	own := map[string]bool{}
 	for _, l := range g.lanes {
-		if l.peerID != "" {
-			own[l.peerID] = true
+		if id := l.LaneID(); id != "" {
+			own[id] = true
 		}
 	}
 	seen := map[string]tmPart{}
@@ -588,8 +605,13 @@ func (t *TelemostTransport) SetFrameSource(src func(max int) [][]byte) { t.frame
 // in its latest Receiver Report.
 func (t *TelemostTransport) UplinkLoss() float64 { return float64(t.uplinkLoss.Load()) / 256 }
 
-// LaneID is this lane's participant id in the room.
-func (t *TelemostTransport) LaneID() string { return t.peerID }
+// LaneID is this lane's participant id in the room. It changes when the lane
+// has to join again.
+func (t *TelemostTransport) LaneID() string {
+	t.peerMu.RLock()
+	defer t.peerMu.RUnlock()
+	return t.peerID
+}
 
 // Watching lists the peer lanes our lanes are currently subscribed to.
 func (g *TelemostGroup) Watching() []string {

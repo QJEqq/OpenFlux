@@ -13,7 +13,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/transport/avito"
@@ -157,10 +156,12 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 	if maxLanes < n {
 		maxLanes = n
 	}
+	// No SetHealthDeadline: a stripe that has closed itself is never opened
+	// again, so a minute without the service would leave a node's channel
+	// without Telemost until the node is restarted. The lanes come back by
+	// themselves and join the conference anew when the server has forgotten them.
 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)
-	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
-	stripe.SetHealthDeadline(60 * time.Second)
-	return stripe
+	return transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
 }
 
 // A Telemost carrier starts with telemostLanes lanes and adds one whenever
