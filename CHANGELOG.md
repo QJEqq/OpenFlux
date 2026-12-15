@@ -27,6 +27,8 @@ All notable changes to the OpenFlux core. Format loosely follows
   one that has failed three times in a row joins the conference anew instead of coming back with dead credentials.
 - **Telemost: no goroutine is left behind after a disconnect.** Each connect of an app left one running, and with it the
   lanes it looked after.
+- **Telemost on Android stays out of the VPN it carries.** A call tries a path from every network interface, the app's own
+  `tun0` included; on Android 8 and 9 such a path could win and send the tunnel into itself.
 - **Cups: the client's writes are no longer lost.** The client writes the second half of a room's text. It named the place
   of its write from the last text it had seen, and the site did not find it once the exit had made the first half longer or
   shorter by some 500 characters. On the bench a sixth to a quarter of the writes was lost and waited for a resend. The

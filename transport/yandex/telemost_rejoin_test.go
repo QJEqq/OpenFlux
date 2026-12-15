@@ -95,6 +95,15 @@ func TestTelemostJoinsAgainAfterSeveralFailedSockets(t *testing.T) {
 	}
 }
 
+// On a phone the only tun is the app's own VPN; mobile data and Wi-Fi stay.
+func TestTelemostStaysOutOfItsOwnVPN(t *testing.T) {
+	for iface, keep := range map[string]bool{"tun0": false, "tun1": false, "wlan0": true, "rmnet_data0": true, "ccmni1": true, "eth0": true} {
+		if notOwnVPN(iface) != keep {
+			t.Errorf("%s: kept = %v, want %v", iface, !keep, keep)
+		}
+	}
+}
+
 // The clock of a group goes with its lanes.
 func TestTelemostGroupClockStops(t *testing.T) {
 	g := NewTelemostGroup("", testMeeting, 3, false, transport.DefaultConfig())

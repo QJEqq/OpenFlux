@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -1205,6 +1206,20 @@ func newTelemostMediaEngine() (*webrtc.MediaEngine, error) {
 	return mediaEngine, nil
 }
 
+// telemostSettings keeps a call out of the VPN that it carries. ICE tries a path
+// from every interface, and on Android a tun is this app's own: one VPN runs at
+// a time. Android's per-app rules do not stop a socket bound to its address, so
+// a lane that settled on it would send the tunnel into itself.
+func telemostSettings() webrtc.SettingEngine {
+	var s webrtc.SettingEngine
+	if runtime.GOOS == "android" {
+		s.SetInterfaceFilter(notOwnVPN)
+	}
+	return s
+}
+
+func notOwnVPN(iface string) bool { return !strings.HasPrefix(iface, "tun") }
+
 // newTelemostSubscriberAPI builds the WebRTC API for the subscriber
 // PeerConnection with receiver-side congestion feedback wired up.
 //
@@ -1232,7 +1247,7 @@ func newTelemostSubscriberAPI() (*webrtc.API, error) {
 	}
 	if envOrDefault("TELEMOST_SUB_BWE", "0") == "0" {
 		utils.Debugf("[Telemost] subscriber BWE feedback DISABLED (baseline)")
-		return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine)), nil
+		return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithSettingEngine(telemostSettings())), nil
 	}
 	// Register ONLY transport-cc: TWCC feedback needs the transport-wide
 	// sequence number on inbound RTP. Deliberately NOT MID or RID — pion
@@ -1271,7 +1286,8 @@ func newTelemostSubscriberAPI() (*webrtc.API, error) {
 	}
 	utils.Debugf("[Telemost] subscriber BWE feedback ENABLED (TWCC+RR, nack=%s)",
 		envOrDefault("TELEMOST_SUB_NACK", "0"))
-	return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithInterceptorRegistry(ir)), nil
+	return webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithInterceptorRegistry(ir),
+		webrtc.WithSettingEngine(telemostSettings())), nil
 }
 
 // logSelectedPair logs the candidate pair ICE settled on, and every later
@@ -1333,7 +1349,7 @@ func (t *TelemostTransport) initPublisherPC() error {
 	if err != nil {
 		return err
 	}
-	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine))
+	api := webrtc.NewAPI(webrtc.WithMediaEngine(mediaEngine), webrtc.WithSettingEngine(telemostSettings()))
 	pc, err := api.NewPeerConnection(config)
 	if err != nil {
 		return fmt.Errorf("create publisher PC: %w", err)
