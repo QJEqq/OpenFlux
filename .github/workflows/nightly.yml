@@ -9,14 +9,15 @@ name: Nightly
 #
 # It runs
 #   - on a push to the `nightly` branch (that is how a test build is cut),
-#   - every night, when `nightly` has a commit that has no build yet,
 #   - from "Run workflow", on the chosen branch.
 # The newest 7 nightlies are kept; older ones and their tags are deleted.
+#
+# This fork (QJEqq/OpenFlux) has no nightly run on a schedule: its `nightly`
+# branch is still upstream's 0.17.1, and a scheduled run would publish that
+# here as a prerelease next to the fork's own releases.
 on:
   push:
     branches: [nightly]
-  schedule:
-    - cron: '0 0 * * *'
   workflow_dispatch:
 
 permissions:
