@@ -8,7 +8,8 @@ All notable changes to the OpenFlux core. Format loosely follows
 **Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
 старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
 Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя, встречу для канала создаёт мастер
-ноды. **У Телемоста формат кадров новый:** клиент и ноду обновляй вместе.
+ноды. **У Телемоста формат кадров новый:** клиент и ноду обновляй вместе. После отключения Капс, Авито и Телемост больше
+не остаются в памяти.
 
 ### Added
 
@@ -25,8 +26,9 @@ All notable changes to the OpenFlux core. Format loosely follows
 - **Telemost comes back after an outage.** With every lane down for a minute the carrier closed itself, and nothing in a
   session opened it again: a node kept its channel without Telemost until it was restarted. Now the lanes keep trying, and
   one that has failed three times in a row joins the conference anew instead of coming back with dead credentials.
-- **Telemost: no goroutine is left behind after a disconnect.** Each connect of an app left one running, and with it the
-  lanes it looked after.
+- **A disconnect no longer leaves its carrier in memory** (olegnowikow, from OpenFluxTeam/OpenFlux). Cups, Avito and
+  Telemost kept the buffers of every connection that had ended, about 7 MB each, for as long as the process ran. The lanes
+  of Telemost also kept a goroutine of their own.
 - **Telemost on Android stays out of the VPN it carries.** A call tries a path from every network interface, the app's own
   `tun0` included; on Android 8 and 9 such a path could win and send the tunnel into itself.
 - **Cups: the client's writes are no longer lost.** The client writes the second half of a room's text. It named the place
