@@ -7,8 +7,14 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 **Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
 старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
-Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя. **У Телемоста формат кадров новый:**
-клиент и ноду обновляй вместе.
+Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя, встречу для канала создаёт мастер
+ноды. **У Телемоста формат кадров новый:** клиент и ноду обновляй вместе.
+
+### Added
+
+- **The node wizard makes a Telemost meeting** (`createTelemost`) on the operator's account, as it does boards and documents.
+  Both ends of the channel join it by its link as guests; the sign-in stays with the panel. The link is tried as a guest
+  before it is returned.
 
 ### Fixed
 

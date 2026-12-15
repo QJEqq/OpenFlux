@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -307,5 +308,42 @@ func TestNodeWizardKit(t *testing.T) {
 	}
 	if bad := wizardCall(t, w, "kit", map[string]interface{}{"channel": "of-kit", "key": key, "source": "nonsense"}); bad["ok"] != false {
 		t.Errorf("an unknown source made a kit: %v", bad)
+	}
+}
+
+// A Telemost meeting is made on the account whose cookies arrive on stdin, and
+// the panel reads an account's trouble off the error.
+func TestNodeWizardCreatesATelemostMeeting(t *testing.T) {
+	const link = "https://telemost.yandex.ru/j/12345678901234"
+	w := newNodeWizard()
+	var got map[string]string
+	w.newTelemost = func(_ context.Context, cookies map[string]string) (string, error) {
+		got = cookies
+		return link, nil
+	}
+	store := base64.StdEncoding.EncodeToString([]byte(`{"https://docs.yandex.ru/a":{"Session_id":"s1"},"b":{"sessionid2":"s2"}}`))
+	if r := wizardCall(t, w, "createTelemost", wizardParams{Cookies: store}); r["ok"] != true || r["url"] != link {
+		t.Fatalf("createTelemost: %v", r)
+	}
+	if len(got) != 2 || got["Session_id"] != "s1" || got["sessionid2"] != "s2" {
+		t.Fatalf("cookies passed on: %v", got)
+	}
+	if _, err := provision.CheckTransports([]provision.ChannelTransport{{Type: "telemost", URL: link}}); err != nil {
+		t.Fatalf("a node would not take the link: %v", err)
+	}
+
+	w.newTelemost = func(context.Context, map[string]string) (string, error) {
+		return "", errors.New("Телемост не видит вход в аккаунт: API returned status 401: {}")
+	}
+	r := wizardCall(t, w, "createTelemost", wizardParams{Cookies: store})
+	if r["ok"] != false || !strings.Contains(r["error"].(string), "встречу Телемоста") || !strings.Contains(r["error"].(string), "status 401") {
+		t.Fatalf("createTelemost failure: %v", r)
+	}
+	w.newTelemost = func(context.Context, map[string]string) (string, error) {
+		t.Fatal("asked for a meeting without an account")
+		return "", nil
+	}
+	if r := wizardCall(t, w, "createTelemost", nil); r["ok"] != false || !strings.Contains(r["error"].(string), "cookies") {
+		t.Fatalf("createTelemost without cookies: %v", r)
 	}
 }

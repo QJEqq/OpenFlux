@@ -99,6 +99,9 @@ type nodeWizard struct {
 	// newVolgaDoc makes a Yandex document (volga/vyandex) on an operator's
 	// account and returns its editor URL, shared edit-by-link.
 	newVolgaDoc func(ctx context.Context, cookies map[string]string) (string, error)
+	// newTelemost makes a Telemost meeting on an operator's account and
+	// returns its link; both ends of the channel join it as guests.
+	newTelemost func(ctx context.Context, cookies map[string]string) (string, error)
 }
 
 func newNodeWizard() *nodeWizard {
@@ -112,6 +115,7 @@ func newNodeWizard() *nodeWizard {
 		},
 		newBoard:    yandex.CreateBoard,
 		newVolgaDoc: yandex.CreateVolgaDoc,
+		newTelemost: yandex.CreateTelemost,
 	}
 }
 
@@ -380,6 +384,20 @@ func (w *nodeWizard) handle(req wizardRequest) map[string]interface{} {
 			return wizardFailure(fmt.Errorf("не удалось создать документ Яндекса: %v", err), nil)
 		}
 		return wizardOK(map[string]interface{}{"url": docURL})
+	case "createTelemost":
+		// Like createBoard but for a Telemost meeting: the sign-in is needed
+		// to create it, the node and the phone join it by link.
+		cookies, err := cookiesUnion(p.Cookies)
+		if err != nil {
+			return wizardFailure(err, nil)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		link, err := w.newTelemost(ctx, cookies)
+		if err != nil {
+			return wizardFailure(fmt.Errorf("не удалось создать встречу Телемоста: %v", err), nil)
+		}
+		return wizardOK(map[string]interface{}{"url": link})
 	case "shareLink":
 		link, err := provision.ShareLinkContext(p.Name, p.Key, p.Host, p.ChannelPort, p.transports(), p.Context)
 		if err != nil {
