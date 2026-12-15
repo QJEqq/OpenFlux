@@ -107,6 +107,8 @@ type fakeSock struct {
 
 	limit *boardsPace // the server's budget for this socket
 
+	pongs atomic.Int32 // answers to our pings ("2"): everything sent before one was handled
+
 	gone      chan struct{} // the socket is closed
 	relayOnce sync.Once
 	relayQ    chan fakeRelayed
@@ -291,6 +293,9 @@ func (f *fakeSocketBoard) handle(s *fakeSock, m string) {
 	switch {
 	case m == "40":
 		s.send(`40{"sid":"nsp"}`)
+		return
+	case m == "3":
+		s.pongs.Add(1)
 		return
 	case !strings.HasPrefix(m, "42"):
 		return

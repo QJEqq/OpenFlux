@@ -306,7 +306,11 @@ func smallExchanges(t *testing.T, fcOn bool) (median time.Duration, bulkDone boo
 	defer m.Close()
 	newFCExit(link, fcOn)
 
-	bulk := bulkServer(t, 1<<30) // effectively endless: it is stopped when the mux closes
+	// 256 MB over the four downloads keeps this 3 MB/s link busy for longer than
+	// the test runs (it is stopped when the mux closes). Without flow control the
+	// exit queues everything it reads at once, so an endless server took over
+	// 6 GB here, and under -race over 10 GB and the CI runner with it.
+	bulk := bulkServer(t, 64<<20)
 	defer bulk.Close()
 	echo := fcEchoServer(t)
 	defer echo.Close()

@@ -291,8 +291,18 @@ func TestBoardsNamesakeIsNotUs(t *testing.T) {
 		p.send(fmt.Sprintf(`42["dashboard",{"action":"participant-connected","data":{"participant":{"session":"","hash":%q,"name":%q,"editor":true}}}]`,
 			strings.Repeat("e", 32), a.GuestName()))
 		p.send(`42["dashboard",{"action":"participant-connected","data":{"participant":{"session":"after","hash":"x","name":"another","editor":true}}}]`)
+		p.send("2")
 	}
-	waitFor(t, 3*time.Second, "the arrivals", func() bool { return sess.Info.session == "after" })
+	// The carrier answers a ping on the goroutine that reads the socket, so
+	// the pong means both arrivals were handled before it.
+	waitFor(t, 3*time.Second, "the arrivals", func() bool {
+		for _, p := range f.peers() {
+			if p.pongs.Load() == 0 {
+				return false
+			}
+		}
+		return true
+	})
 	if got := *sess.creatorHash.Load(); got != us {
 		t.Fatalf("we are %s now, were %s", got, us)
 	}
