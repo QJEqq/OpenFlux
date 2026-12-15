@@ -34,7 +34,9 @@ zstd codec, and two exit-node backends (L3 raw forward / L4 gVisor proxy).
 
 The core behind the Android client [Avaca](https://github.com/QJEqq/avaca) and the
 [Supwave](https://github.com/QJEqq/supwave) panel. It is OpenFlux 0.17.1 with
-everything that could do still in place, under the same GPL-3.0.
+everything it could do still in place, under the same GPL-3.0. OpenFlux 0.18.0 and
+the later changes in [OpenFluxTeam/OpenFlux](https://github.com/OpenFluxTeam/OpenFlux)
+are not included.
 
 What it adds:
 
@@ -56,6 +58,10 @@ Before you use it:
 - **Update the client and the node together.** Cups has a new message format, and an old
   and a new build do not understand each other. The JS and PHP versions of Cups are
   still on the old one, which the site no longer accepts.
+- **This fork's Cups and the Cups of OpenFluxTeam/OpenFlux do not understand each
+  other.** Their 0.18.0 sends the data in cursor positions, and their text channel
+  (`CUPS_CODE=1`, added after 0.18.0) has a format of its own. Other transports have
+  not been tried against their builds.
 - **Cups is a spare transport.** It is less tested than boards, and the site limits the
   requests of one address.
 - **Avito does not work at the moment:** the service no longer creates rooms without a

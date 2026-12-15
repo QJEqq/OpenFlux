@@ -9,12 +9,13 @@ All notable changes to the OpenFlux core. Format loosely follows
 [Avaca](https://github.com/QJEqq/avaca) и панель [Supwave](https://github.com/QJEqq/supwave). Основа - OpenFlux 0.17.1.
 Нода теперь живёт в одном Docker-контейнере и управляется панелью, доски убирают за собой, Cups, Mail.ru и Авито
 держатся в пределах своих сервисов, а подключение можно отменить. **Обновляй клиент и ноду вместе:** у Cups новый формат
-сообщений, со старой сборкой он не работает. Авито сейчас не работает совсем: сервис перестал создавать комнаты без
-входа.
+сообщений, со старой сборкой он не работает. С Cups из OpenFluxTeam/OpenFlux 0.18 и новее он тоже не работает. Авито
+сейчас не работает совсем: сервис перестал создавать комнаты без входа.
 
 The first release of the fork behind the Android client Avaca and the Supwave panel, on top of OpenFlux 0.17.1.
-**Update the client and the node together:** Cups has a new message format. Avito does not work at the moment, the
-service no longer creates rooms without a sign-in.
+**Update the client and the node together:** Cups has a new message format. It does not work with the Cups of
+OpenFluxTeam/OpenFlux 0.18 or later either. Avito does not work at the moment, the service no longer creates rooms
+without a sign-in.
 
 ### Added
 
@@ -64,6 +65,9 @@ service no longer creates rooms without a sign-in.
   the waiting after a refusal only on a local stand.
 - The tests of `js/cupsonline.js` against the native Cups transport are skipped: the script carries the official signature and
   can only change together with it.
+- OpenFluxTeam/OpenFlux 0.18.0 and what came after it are not in this fork. Their Cups sends the data in cursor positions,
+  and the text channel on their main branch (`CUPS_CODE=1`) has a format of its own: neither works with this fork's Cups.
+  Other transports have not been tried against their builds.
 
 ## [0.17.1] / node-v1.7.3 - 2026-10-29 (OpenFluxTeam/OpenFlux)
 
