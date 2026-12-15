@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"encoding/binary"
 	"math/rand"
 	"sync"
@@ -483,4 +484,65 @@ func TestSenderLaneWindowFreesOnAGoneReceiver(t *testing.T) {
 		t.Fatalf("no lane sends a new piece after the receiver came back: inflight %d/%d, windows %.0f/%.0f",
 			q.laneTx[0]-q.laneAck[0], q.laneTx[1]-q.laneAck[1], q.lane[0].win, q.lane[1].win)
 	}
+}
+
+// A piece of our own that the carrier hands back is not a restarted peer. It
+// was taken for one, and what the real peer sent next was then dropped as its
+// previous run's for staleRunFor.
+func TestStripeIgnoresItsOwnPieces(t *testing.T) {
+	const mine, theirs = uint32(1000), uint32(2_000_000_000)
+	for name, after := range map[string]int{"before the peer's": 0, "in the midst of the peer's": 20} {
+		t.Run(name, func(t *testing.T) {
+			s, heard := heardBy(t)
+			s.snd.mu.Lock()
+			s.snd.seq, s.snd.low = mine+3, mine+1 // three pieces sent
+			s.snd.mu.Unlock()
+			var want []byte
+			for i := 0; i <= 40; i++ {
+				if i > 0 {
+					s.onLane(0, stripePiece(theirs+uint32(i), theirs+1, byte(i)))
+					want = append(want, byte(i))
+				}
+				if i == after {
+					s.onLane(0, stripePiece(mine+3, mine+1, 203))
+					s.onLane(0, stripePiece(mine+2, mine+1, 202))
+				}
+			}
+			s.onLane(0, stripePiece(3_000_000_000, 3_000_000_000, 41)) // a peer that did restart
+			want = append(want, 41)
+			if got := heard(len(want)); !bytes.Equal(got, want) {
+				t.Fatalf("got %v, want the peer's pieces alone, 1 to 41", got)
+			}
+			if n := s.ownBack.Load(); n != 2 {
+				t.Fatalf("%d of our own counted, want 2", n)
+			}
+		})
+	}
+}
+
+// heardBy is a stripe and what it has handed on: one byte of each frame, once
+// n of them are there or two seconds have passed.
+func heardBy(t *testing.T) (*StripedTransport, func(n int) []byte) {
+	t.Helper()
+	var mu sync.Mutex
+	var heard []byte
+	s := NewStripedTransport([]Transport{&fakeTransport{}})
+	s.Receive(func(b []byte) { mu.Lock(); heard = append(heard, b[0]); mu.Unlock() })
+	return s, func(n int) []byte {
+		for end := time.Now().Add(2 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+			mu.Lock()
+			b := bytes.Clone(heard)
+			mu.Unlock()
+			if len(b) >= n || time.Now().After(end) {
+				return b
+			}
+		}
+	}
+}
+
+// stripePiece is a frame that is whole in one piece, as it goes on the wire.
+func stripePiece(seq, low uint32, frame ...byte) []byte {
+	b := binary.BigEndian.AppendUint32([]byte{stripeMagic}, seq)
+	b = append(binary.BigEndian.AppendUint32(b, low), 0)
+	return append(b, frame...)
 }

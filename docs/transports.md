@@ -48,7 +48,7 @@ cursor positions, which the site no longer accepts.
 The site limits the requests of one address. The cores of a host share that
 budget through small files in the temp directory:
 
-- **Messages:** a burst of 300, then 18 a second (`CUPS_ADDR_BURST`,
+- **Messages:** a burst of 200, then 18 a second (`CUPS_ADDR_BURST`,
   `CUPS_ADDR_RATE`; 0 turns it off).
 - **Entering saved rooms:** every exit has its first room at once. Of all rooms the
   host's exits enter 8 at once, then one a second (`CUPS_ENTER_RATE`; 0 for all at

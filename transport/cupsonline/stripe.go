@@ -33,10 +33,13 @@ var stripeOptions = transport.StripeOptions{
 	MinRTO:     1500 * time.Millisecond,
 	MaxRTO:     8 * time.Second,
 	NoPacing:   true,
-	// CoDel must sit above the room relay RTT (0.4-1 s) or it drops
-	// pieces the relay is still delivering.
-	CodelTarget:   1500 * time.Millisecond,
-	CodelInterval: 6 * time.Second,
+	// CoDel must let through the bursts a round trip of the relay (0.4-1 s)
+	// makes: at 150 ms it dropped them. At 1.5 s over 6 s it came too late:
+	// a download had megabytes in the queue by then, and the next page waited
+	// 10-20 s behind them. On the bench, over round trips of 0.3-1.1 s, this
+	// keeps the speed of the long queue with waits of 1-2 s.
+	CodelTarget:   400 * time.Millisecond,
+	CodelInterval: 1500 * time.Millisecond,
 	AckInterval:   100 * time.Millisecond,
 	HoleDeadline:  10 * time.Second,
 	LaneWindow:    true,

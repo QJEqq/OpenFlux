@@ -68,6 +68,7 @@ type StripedTransport struct {
 	asm []byte // frame being reassembled (delivery goroutine only)
 
 	ackSent, ackRecv atomic.Uint64
+	ownBack          atomic.Uint64 // our own pieces a lane handed back (onLane)
 
 	pumpMu sync.Mutex
 	pumps  []chan struct{} // wake-ups of the lanes that cannot pull
@@ -555,7 +556,21 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 		if lane >= 0 && lane < maxStripeLanes {
 			s.laneRecv[lane].Add(1)
 		}
-		s.ro.push(binary.BigEndian.Uint32(b[1:5]), binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:])
+		seq := binary.BigEndian.Uint32(b[1:5])
+		if s.snd.numbers(seq) && !s.ro.follows(seq) {
+			// Our own piece, handed back: a carrier whose two ends write into
+			// one document can have a write land in the other end's half (live,
+			// 2026-12-15, cups.online: once in each of three sessions, within
+			// seconds of the first page). Taken for the peer's, it looked like
+			// a restart of the peer, and all the real peer sent was dropped as
+			// its previous run's for staleRunFor: 16 s without a byte.
+			n := s.ownBack.Add(1)
+			if utils.Throttled("stripe.own", time.Minute) {
+				utils.Infof("[STRIPE] the carrier handed back our own piece (%d so far): ignored", n)
+			}
+			return
+		}
+		s.ro.push(seq, binary.BigEndian.Uint32(b[5:9]), b[stripeHeader:])
 		return
 	}
 	if len(b) >= ackHeader && b[0] == stripeAckMagic {
@@ -991,6 +1006,14 @@ func (q *sender) enqueue(b []byte) bool {
 	q.queue = append(q.queue, queuedFrame{b: cp, at: time.Now()})
 	q.queueBytes += len(cp)
 	return true
+}
+
+// numbers reports whether seq is of a piece this sender has sent lately.
+func (q *sender) numbers(seq uint32) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	d := int32(seq - q.seq)
+	return d <= 0 && d > -txRingSize
 }
 
 // forget drops all that was meant for the peer's previous run. Its receiver is
@@ -1727,6 +1750,13 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.hi = seq
 	}
 	r.drainLocked()
+}
+
+// follows reports whether seq belongs to the run being received.
+func (r *reorderBuffer) follows(seq uint32) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.started && sameRun(seq, r.next)
 }
 
 func (r *reorderBuffer) resyncLocked(seq, low uint32) {

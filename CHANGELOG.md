@@ -3,6 +3,30 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+**Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
+старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
+
+### Fixed
+
+- **Cups: the client's writes are no longer lost.** The client writes the second half of a room's text. It named the place
+  of its write from the last text it had seen, and the site did not find it once the exit had made the first half longer or
+  shorter by some 500 characters. On the bench a sixth to a quarter of the writes was lost and waited for a resend. The
+  client now has the place looked for from the end of the text. With the delays of the real site a page opens there in 13 s
+  instead of 30-37, and a download runs at 100-110 KB/s instead of 30.
+- **Cups: the write after a lost one is no longer lost as well.** After a 429, or when both sides had written at the same
+  moment, it was made to replace a write that was not in the text.
+- **A packet of our own that the carrier hands back is no longer taken for the other side's.** It looked like a restart of the
+  other side, and all it sent was then dropped for 16 seconds.
+
+### Changed
+
+- **Cups: a message is filled when its turn comes,** with everything that is waiting by then, so that the same number of
+  messages carries more.
+- **Cups: the queue for the rooms is kept shorter,** so a small request does not wait behind a download for seconds.
+- **Cups: the burst is 200 messages, it was 300.** 300 and then 18 a second are over the site's limit for half a minute.
+
 ## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 
 **Коротко по-русски.** Первый выпуск форка: ядро, на котором работают Android-клиент

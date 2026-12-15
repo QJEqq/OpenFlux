@@ -169,8 +169,11 @@ type CupsonlineConfig struct {
 	// stripe starved (22.5 KB/s: a message waits its turn, the lanes resend
 	// what they think lost). So the gate keeps 18 a second, the node's cores
 	// together, and a refusal moves the session off the rooms until they take
-	// messages again (see SendBlocked). AddrRate 0 turns the gate off. CUPS_ADDR_RATE, CUPS_ADDR_BURST and
-	// OPENFLUX_CUPS_GATE_FILE ("off": this process only) override them.
+	// messages again (see SendBlocked). The burst is 200: one of 300 and then
+	// 18 a second is over the 800 in half a minute by itself, and a long
+	// download was refused that far into it. AddrRate 0 turns the gate off.
+	// CUPS_ADDR_RATE, CUPS_ADDR_BURST and OPENFLUX_CUPS_GATE_FILE ("off": this
+	// process only) override them.
 	AddrRate     float64
 	AddrBurst    int
 	AddrGateFile string
@@ -241,7 +244,7 @@ func DefaultCupsonlineConfig() CupsonlineConfig {
 		RateBrake:     true,
 
 		AddrRate:     18,
-		AddrBurst:    300,
+		AddrBurst:    200,
 		AddrGateFile: cupsGateFile(),
 	}
 }
@@ -695,6 +698,9 @@ type cupsWS struct {
 	limitTold *atomic.Int64
 	// enter paces the joins of an exit's rooms, nil: at once (see EnterRate).
 	enter *transport.AddressGate
+	// turns is held by the room that waits for the address's budget with a
+	// message of the stripe's: one at a time (see pullLoop).
+	turns *sync.Mutex
 
 	// authPtr is swapped on every re-join (fresh tokens), so it's atomic. It
 	// stays nil until the room has been entered at least once.
@@ -762,6 +768,8 @@ type cupsWS struct {
 	rawDoc      string // last-seen full server document (both slots)
 	rawVer      int64  // its version
 	myVal       string // base64 of our slot's current value, as on the server
+	missed      int    // writes in a row the server did not apply
+	knownPlace  bool   // the client names the place it knows, not the end (see endPatch)
 	sawSep      bool   // whether the two-slot separator is in play yet
 	// Deduping peer updates goes by version, not content: consecutive parts of
 	// one packet can be byte-identical (repetitive data on 256-aligned cuts),
@@ -839,6 +847,8 @@ func (w *cupsWS) setMySlot(doc, val string) string {
 // server locates a patch within a bounded distance of where it expects it: a
 // patch anchored only by the separator, as if the peer's slot were empty, is
 // unfindable once that slot holds kilobytes of data, and the write is lost.
+// Our slot A is at the start of the document, always where the patch says; for
+// slot B see endPatch.
 // With no separator yet (the first write) the room is still the bare template,
 // so fall back to a diff of the whole thing, which lays the separator down.
 func (w *cupsWS) slotPatch(doc, old, val string) string {
@@ -866,8 +876,55 @@ func (w *cupsWS) slotPatch(doc, old, val string) string {
 		before := doc[:i+len(docSep)] // peer slot + separator
 		diffs = append([]diffmatchpatch.Diff{{Type: diffmatchpatch.DiffEqual, Text: before}}, change...)
 	}
-	return w.dmp.PatchToText(w.dmp.PatchMake(diffs))
+	patches := w.dmp.PatchMake(diffs)
+	if !w.writesSlotA && !w.knownPlace {
+		return w.endPatch(patches, i+len(docSep), old)
+	}
+	return w.dmp.PatchToText(patches)
 }
+
+// pastEnd is past the end of any document. The server looks for a patch around
+// the place it names, and takes a place past the end for the end.
+const pastEnd = 1 << 20
+
+// placeMisses is how many writes in a row may go amiss before the client names
+// the place of the next one the other way, the end or the place it knows: a
+// server may take a place past the end for something else.
+const placeMisses = 3
+
+// endPatch is the text of patches, made to replace old in our slot B, which
+// begins at start, so that the server finds the slot wherever it is by then.
+// The exit rewrites slot A, in front of it, many times a second, with anything
+// from nothing to 16 KB, so the place our last view of the document gives is
+// mostly off, and the server does not find a patch some 500 characters from
+// where it says it is (half of diff-match-patch's Match_Distance). On the bench
+// a sixth to a quarter of the client's writes was lost that way, the more the
+// longer the way to the server; its acks and requests waited for a resend, and
+// a page took three times as long.
+//
+// So the patches are placed past the end, and before them goes one that changes
+// nothing: the last characters of our slot, which are the last ones of the
+// document whatever its length. The server finds it there and moves the patches
+// after it by as much as it was off, so they land on the spot.
+func (w *cupsWS) endPatch(patches []diffmatchpatch.Patch, start int, old string) string {
+	n := min(len(old), w.dmp.MatchMaxBits)
+	tail := old[len(old)-n:]
+	if strings.Trim(tail, base64Chars) != "" {
+		return w.dmp.PatchToText(patches) // not a value of ours; a patch would have to escape it
+	}
+	for i := range patches {
+		patches[i].Start1 += pastEnd
+		patches[i].Start2 += pastEnd
+	}
+	text := w.dmp.PatchToText(patches)
+	if n == 0 {
+		return text // the slot is empty: the patch itself is at the end
+	}
+	at := pastEnd + start + len(old) - n + 1
+	return fmt.Sprintf("@@ -%d,%d +%d,%d @@\n %s\n", at, n, at, n, tail) + text
+}
+
+const base64Chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
 
 // seeDocLocked keeps the newest document the server has shown us. The replies
 // to our writes and the room's pushes overtake one another, and going back to
@@ -908,6 +965,17 @@ func (w *cupsWS) absorbMine(code string, ver int64) {
 	defer w.docMu.Unlock()
 	w.seeDocLocked(code, ver)
 	if m, ok := w.mySlotOf(w.rawDoc); ok { // the newest one, this write in it
+		if m == w.myVal {
+			w.missed = 0
+		} else if w.framed && !w.writesSlotA { // not a batch's, whose later writes are on their way
+			if w.missed++; w.missed == placeMisses {
+				w.missed, w.knownPlace = 0, !w.knownPlace
+				if utils.Throttled("cups.place", time.Minute) {
+					utils.Infof("[CUPS] room %s: %d writes in a row did not land, placing the next ones the other way (from the end: %v)",
+						shortRoom(w.roomUUID), placeMisses, !w.knownPlace)
+				}
+			}
+		}
 		w.myVal = m
 	}
 	if ver > w.echoVer {
@@ -1192,6 +1260,7 @@ func (w *cupsWS) connectAndServe() error {
 	w.docMu.Lock()
 	w.rawDoc, w.myVal, w.sawSep, w.lastPeerVer = "", "", false, 0
 	w.rawVer, w.echoVer = 0, 0
+	w.missed, w.knownPlace = 0, false
 	w.myVers = map[int64]bool{}
 	w.docMu.Unlock()
 	// The replies to RPCs sent on the old socket will never come; start the
@@ -1493,6 +1562,12 @@ var cupsNow = time.Now
 // the rest of the stream out of step. This way a lost message costs exactly
 // its pieces, which the stripe resends. A piece is at most one message
 // (stripePieceBytes), so the one that does not fit opens the next message.
+//
+// The address's budget allows so many messages a second, whatever is in them,
+// so a message is filled when its turn comes, with all that has come by then.
+// One room at a time waits for a turn, holding a single piece; filled before
+// the wait, as they were, the messages of all the rooms went out half empty,
+// each ~0.4 s old, and what came meanwhile needed messages of its own.
 func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 	var hdr [2]byte
 	var next []byte // a pulled piece that did not fit the last message
@@ -1509,6 +1584,23 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 		w.stats.packetsSent.Add(1)
 		w.stats.bytesSent.Add(uint64(len(p)))
 		return true
+	}
+	// fill adds what the stripe has for this room: one pull of it, or all that fits.
+	fill := func(once bool) {
+		for next == nil {
+			pieces := src(1)
+			if len(pieces) == 0 {
+				return
+			}
+			for _, p := range pieces {
+				if next != nil || !add(p) {
+					next = p
+				}
+			}
+			if once {
+				return
+			}
+		}
 	}
 	for w.ctx.Err() == nil {
 		if !w.connected.Load() {
@@ -1539,21 +1631,28 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 				return
 			}
 		}
+		w.turns.Lock()
+		if !w.connected.Load() {
+			w.turns.Unlock()
+			continue
+		}
 		buf = buf[:0]
 		if next != nil && add(next) {
 			next = nil
 		}
-		for next == nil {
-			pieces := src(1)
-			if len(pieces) == 0 {
-				break
-			}
-			for _, p := range pieces {
-				if next != nil || !add(p) {
-					next = p
-				}
-			}
+		if len(buf) == 0 {
+			fill(true)
 		}
+		if len(buf) > 0 {
+			// The address's budget, kept ahead of time by every room of the host
+			// (see CupsonlineConfig.AddrRate), and after a 429 anyway the brake.
+			if !w.takeTurn() || (w.brake != nil && !w.brake.Wait(w.ctx)) {
+				w.turns.Unlock()
+				return
+			}
+			fill(false)
+		}
+		w.turns.Unlock()
 		if len(buf) == 0 {
 			if next != nil {
 				// Bigger than a message: the stripe never cuts one so big.
@@ -1570,14 +1669,6 @@ func (w *cupsWS) pullLoop(src func(max int) [][]byte) {
 			}
 			idle.Stop()
 			continue
-		}
-		// The address's budget, kept ahead of time by every room of the host
-		// (see CupsonlineConfig.AddrRate), and after a 429 anyway the brake.
-		if !w.takeTurn() {
-			return
-		}
-		if w.brake != nil && !w.brake.Wait(w.ctx) {
-			return
 		}
 		w.lastSend = time.Now()
 		id := w.nextID()
@@ -1655,17 +1746,7 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 	copy(payload[2:], chunk)
 	val := base64.StdEncoding.EncodeToString(payload)
 
-	w.docMu.Lock()
-	// Patch our slot from its last value (myVal) to the new one, positioned in
-	// the last document the server showed us (rawDoc) so the peer's slot gives
-	// the patch its true place and the server finds it even when that slot is
-	// large. myVal, not rawDoc's copy of our slot, is the base, so a batch's
-	// patches chain before their replies land. On the first write rawDoc is
-	// still the bare template and slotPatch lays the separator down.
-	diff := w.slotPatch(w.rawDoc, w.myVal, val)
-	w.sawSep = true
-	w.myVal = val
-	w.docMu.Unlock()
+	diff := w.nextPatch(val)
 
 	a := w.auth()
 	return w.writeJSON(map[string]interface{}{
@@ -1679,6 +1760,30 @@ func (w *cupsWS) sendChunkID(chunk []byte, id int64) error {
 		},
 		"id": id,
 	})
+}
+
+// nextPatch is the patch that puts val into our slot, taken for written from
+// here on. It goes from the slot's last value (myVal) to the new one, positioned
+// in the last document the server showed us (rawDoc) so the peer's slot gives
+// the patch its true place and the server finds it even when that slot is large.
+// On the first write rawDoc is still the bare template and slotPatch lays the
+// separator down.
+//
+// A batch sends several patches before any reply, so there myVal is what we last
+// sent and the patches chain. A stripe lane has one write in flight at a time,
+// and by the next one the newest document says what the slot holds: not a write
+// that was refused (429), nor one the peer's, crossing with it, has undone. The
+// patch from such a value is not found, and the write after it was lost too.
+func (w *cupsWS) nextPatch(val string) string {
+	w.docMu.Lock()
+	defer w.docMu.Unlock()
+	if m, ok := w.mySlotOf(w.rawDoc); ok && w.framed {
+		w.myVal = m
+	}
+	diff := w.slotPatch(w.rawDoc, w.myVal, val)
+	w.sawSep = true
+	w.myVal = val
+	return diff
 }
 
 // bytesPerNumber is how many bytes ride in one row/column integer. cups.online
@@ -1962,6 +2067,8 @@ func (w *cupsWS) Send(data []byte) error {
 type CupsonlineTransport struct {
 	*transport.BaseTransport
 
+	// turns lets one room at a time wait for the address's budget (see pullLoop).
+	turns sync.Mutex
 	// brake paces every room's messages once cups.online refuses one.
 	brake     *transport.RateBrake
 	brakeOnce sync.Once
@@ -2125,6 +2232,7 @@ func (t *CupsonlineTransport) Start() error {
 			limit:       t.addressPause(),
 			limitTold:   &t.limitTold,
 			enter:       t.enterGate(),
+			turns:       &t.turns,
 			stats:       &channelStats{idx: i, roomUUID: s.id},
 		}
 		// Command ids 1 and 2 are connect and subscribe.
