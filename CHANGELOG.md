@@ -3,7 +3,7 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [0.17.1-avaca.1] - 2026-12-14 (QJEqq/OpenFlux)
+## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 
 **Коротко по-русски.** Первый выпуск форка: ядро, на котором работают Android-клиент
 [Avaca](https://github.com/QJEqq/avaca) и панель [Supwave](https://github.com/QJEqq/supwave). Основа - OpenFlux 0.17.1.
