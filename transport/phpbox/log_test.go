@@ -14,10 +14,28 @@ import (
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
 
+// lockedBuffer is a log that can be read while the exit's goroutines still write to it.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
 // captureLog runs fn at the given debug level and returns what was logged.
 func captureLog(t *testing.T, level int, fn func()) string {
 	t.Helper()
-	var buf bytes.Buffer
+	var buf lockedBuffer
 	utils.SetOutput(&buf)
 	utils.SetLevel(level)
 	t.Cleanup(func() { utils.SetLevel(0) })
