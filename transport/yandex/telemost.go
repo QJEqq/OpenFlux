@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,8 +72,8 @@ type TelemostTransport struct {
 
 	cookies       string
 	conferenceURL string
-	userID        string
 	isExitNode    bool
+	httpClient    *http.Client
 
 	roomID           string
 	peerID           string
@@ -276,13 +277,8 @@ func (t *TelemostTransport) Start() error {
 	if err := t.BaseTransport.Start(); err != nil {
 		return err
 	}
-	if t.conferenceURL == "" {
-		t.userID = extractUserIDFromCookie(t.cookies)
-		if t.userID == "" {
-			return fmt.Errorf("failed to extract user ID from cookies")
-		}
-	} else if t.cookies != "" {
-		t.userID = extractUserIDFromCookie(t.cookies)
+	if t.conferenceURL == "" && telemostSessionCookie(t.cookies) == "" {
+		return fmt.Errorf("Yandex session cookies are required to create a conference")
 	}
 	if err := t.getConnectionInfo(); err != nil {
 		return fmt.Errorf("failed to get connection info: %w", err)
@@ -312,7 +308,10 @@ func (t *TelemostTransport) Stop() error {
 }
 
 func (t *TelemostTransport) getConnectionInfo() error {
-	client := &http.Client{Timeout: 15 * time.Second}
+	client := t.httpClient
+	if client == nil {
+		client = &http.Client{Timeout: 15 * time.Second}
+	}
 	var apiURL, method string
 	if t.conferenceURL != "" {
 		encodedURL := url.QueryEscape(t.conferenceURL)
@@ -336,7 +335,7 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	req.Header.Set("Connection", "keep-alive")
 	if method == "POST" {
 		req.Header.Set("Cookie", t.cookies)
-		req.Header.Set("X-Uid", t.userID)
+		// the api selects the account from its session cookies. session_id is an opaque credential, not an account uid, passing it as x-uid. makes an otherwise authenticated create request return 401.
 	}
 	req.Header.Set("Origin", "https://telemost.yandex.ru")
 	req.Header.Set("Referer", "https://telemost.yandex.ru/")
@@ -346,7 +345,9 @@ func (t *TelemostTransport) getConnectionInfo() error {
 	req.Header.Set("User-Agent", telemostUserAgent)
 	req.Header.Set("X-Telemost-Client-Version", "211.2.0")
 	req.Header.Set("content-type", "application/json")
-	req.Header.Set("idempotency-key", t.idempotencyKey)
+	if method == http.MethodPost {
+		req.Header.Set("idempotency-key", t.idempotencyKey)
+	}
 
 	utils.Debugf("[Telemost] HTTP %s %s", method, apiURL)
 	resp, err := client.Do(req)
@@ -402,7 +403,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 				status = resp.StatusCode
 			}
 			utils.Debugf("[Telemost] WS dial failed (status %d): %v", status, err)
-			t.scheduleReconnect(attempt)
+			t.scheduleReconnect(attempt, false)
 			return
 		}
 		utils.Debugf("[Telemost] WS connected")
@@ -414,7 +415,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 			utils.Debugf("[Telemost] sendHello: %v", err)
 			_ = conn.Close()
 			t.SetConnected(false)
-			t.scheduleReconnect(attempt)
+			t.scheduleReconnect(attempt, false)
 			return
 		}
 		connectedAt := time.Now()
@@ -428,7 +429,7 @@ func (t *TelemostTransport) connectWS(attempt int) {
 				if time.Since(connectedAt) > 15*time.Second {
 					next = -1
 				}
-				t.scheduleReconnect(next)
+				t.scheduleReconnect(next, telemostNeedsRejoin(err))
 				return
 			}
 			if mt == websocket.TextMessage {
@@ -438,23 +439,35 @@ func (t *TelemostTransport) connectWS(attempt int) {
 	}()
 }
 
-func (t *TelemostTransport) scheduleReconnect(attempt int) {
-	next := attempt + 1
-	if !t.IsRunning() || next >= t.GetConfig().MaxReconnectAttempts {
+func telemostNeedsRejoin(err error) bool {
+	var closeErr *websocket.CloseError
+	return errors.As(err, &closeErr) && closeErr.Code == 4000 && closeErr.Text == "TIE-0003"
+}
+
+func (t *TelemostTransport) scheduleReconnect(attempt int, rejoin bool) {
+	for next := attempt + 1; t.IsRunning() && next < t.GetConfig().MaxReconnectAttempts; next++ {
+		d := reconnectBackoff(next)
+		utils.Debugf("[Telemost] reconnect in %v (attempt %d)", d, next)
+		select {
+		case <-time.After(d):
+		case <-t.Done():
+			return
+		}
+		if !t.IsRunning() {
+			return
+		}
+		t.stats.Reconnects.Add(1)
+		// The media endpoint rejected this participant. Join the same
+		// conference again before opening another socket with its credentials.
+		if rejoin {
+			if err := t.getConnectionInfo(); err != nil {
+				utils.Debugf("[Telemost] rejoin failed: %v", err)
+				continue
+			}
+		}
+		t.connectWS(next)
 		return
 	}
-	d := reconnectBackoff(next)
-	utils.Debugf("[Telemost] reconnect in %v (attempt %d)", d, next)
-	select {
-	case <-time.After(d):
-	case <-t.Done():
-		return
-	}
-	if !t.IsRunning() {
-		return
-	}
-	t.stats.Reconnects.Add(1)
-	t.connectWS(next)
 }
 
 func (t *TelemostTransport) writeWSMessage(messageType int, data []byte) error {
@@ -1666,7 +1679,9 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 // connect attempt had given up. Issuing data on the frame clock keeps the
 // whole stream evenly spaced, which is the only shape the SFU's forwarding path
 // has accepted so far.
-// publishFPS is how often runPublisherKeepalive's clock ticks.
+// publishFPS is how often runPublisherKeepalive's clock ticks, and so the
+// most one lane can carry: publishFPS * maxFramesPerTick tunnel pieces a
+// second.
 //
 // Raised from the original 30 to directly cut the tunnel's own round-trip
 // latency floor. Each hop a packet takes through this transport waits, on
@@ -1681,7 +1696,24 @@ func (t *TelemostTransport) handlePublisherAnswer(ans map[string]interface{}) {
 // budget fixes, because that budget was never the bottleneck: real traffic
 // measured nowhere near saturating even the original 30fps*maxFramesPerTick
 // ceiling. 120fps cuts the per-hop wait to under 9ms.
-var publishFPS = envIntDefault("TELEMOST_FPS", 120)
+//
+// At 25 (0.18.0) a lane was capped at 300 pieces/s, about 3 Mbit/s, however
+// little it lost: measured on 08.12.2026 with the exit and the client on one
+// server, a 45 s download through three lanes gave 3.9-4.3 Mbit/s on
+// average at 25, 8.0 at 50, 12.0 at 75 and 11.7 at 100 (200 and 48 frames
+// per tick at 25 were both slower than 100). 100 it is; the idle filler
+// below does not follow it.
+var publishFPS = envIntDefault("TELEMOST_FPS", 100)
+
+// idleFillerEvery: an idle lane sends its filler on this tick in so many,
+// about 25 a second whatever the clock rate, which is what the SFU sees
+// from an idle node and what the receiver's track expects. One filler per
+// tick would make a faster clock cost proportionally more idle traffic.
+var idleFillerEvery = max(1, publishFPS/idleFillerRate)
+
+const idleFillerRate = 25
+
+var vp8FrameMode = envOrDefault("TELEMOST_VP8_MODE", "frame")
 
 // rtpTimestampStep is how much the RTP timestamp advances per frame, at the
 // standard 90kHz video clock rate. It has to track publishFPS: advancing it
@@ -1765,7 +1797,12 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 			}
 		}
 		if len(frames) == 0 {
-			frames = [][]byte{filler(sent)}
+			if sent%idleFillerEvery == 0 {
+				frames = [][]byte{filler(sent)}
+			} else {
+				sent++
+				continue
+			}
 		}
 		// Spread this tick's frames evenly across the tick instead of
 		// writing them back to back. Fragments carry a frameSeq
@@ -1789,19 +1826,44 @@ func (t *TelemostTransport) runPublisherKeepalive() {
 		// well below its clock's rate.
 		gap := frameInterval / time.Duration(len(frames))
 		tickStart := time.Now()
-		for i, payload := range frames {
-			if i > 0 && publishPace {
-				if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
-					time.Sleep(d)
+		if t.shareCodecMime == webrtc.MimeTypeVP8 && vp8FrameMode != "kf" {
+			ts := t.nextShareTS()
+			cv, _ := t.getEncoder().gen.(*CanvasVideoGenerator)
+			var picID uint16
+			var tloIdx uint8
+			if cv != nil {
+				seqNum := cv.frameSeq.Add(1)
+				picID = uint16(seqNum & 0x7fff)
+				tloIdx = uint8(seqNum & 0xff)
+			}
+			isKF := sent%publishFPS == 0
+			for i, payload := range frames {
+				if i > 0 && publishPace {
+					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+						time.Sleep(d)
+					}
+				}
+				var pktBytes []byte
+				if cv != nil {
+					pktBytes = cv.GenerateFramePacket(payload, picID, tloIdx, isKF, i > 0)
+				} else {
+					pktBytes = t.getEncoder().GenerateKeyFrame(payload)
+				}
+				marker := i == len(frames)-1
+				if err := t.writeEncodedRTP(pktBytes, ts, marker); err != nil {
+					utils.Debugf("[Telemost] writeEncodedRTP: %v", err)
 				}
 			}
-			// Hand over the raw wire frame, not a VP8 frame: sendFrame does
-			// the wrapping. Passing an already-wrapped frame in here wrapped
-			// it twice, so the receiver saw an outer VP8 descriptor followed
-			// by a whole second VP8 frame, and decodeBatch read that inner
-			// frame's 0x90 payload descriptor as a batch version byte.
-			if err := t.sendFrame(payload); err != nil {
-				utils.Debugf("[Telemost] sendFrame: %v", err)
+		} else {
+			for i, payload := range frames {
+				if i > 0 && publishPace {
+					if d := time.Until(tickStart.Add(time.Duration(i) * gap)); d > 0 {
+						time.Sleep(d)
+					}
+				}
+				if err := t.sendFrame(payload); err != nil {
+					utils.Debugf("[Telemost] sendFrame: %v", err)
+				}
 			}
 		}
 		sent++
@@ -2529,7 +2591,20 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 	enc := t.getEncoder()
 	frame := enc.GenerateKeyFrame(wire)
 
-	ts := t.nextShareTS()
+	return t.writeEncodedRTP(frame, t.nextShareTS(), true)
+}
+
+func (t *TelemostTransport) writeEncodedRTP(frame []byte, ts uint32, marker bool) error {
+	if len(frame) == 0 {
+		return nil
+	}
+	if t.sharingTrack == nil || t.publishPlan == nil {
+		return fmt.Errorf("publisher track not ready")
+	}
+	if !t.trackReady.Load() {
+		return fmt.Errorf("publisher PC not connected")
+	}
+
 	pt := t.sharePayloadT
 	if pt == 0 {
 		pt = uint8(t.sharingTrack.PayloadType())
@@ -2546,7 +2621,7 @@ func (t *TelemostTransport) sendFrame(wire []byte) error {
 			PayloadType:    pt,
 			SequenceNumber: uint16(t.shareSeq.Add(1)),
 			Timestamp:      ts,
-			Marker:         true,
+			Marker:         marker,
 			SSRC:           layer.ssrc,
 		}
 		// RID: только там, где offer объявил a=rid:<x> send, и только под тем
@@ -3180,7 +3255,7 @@ func (t *TelemostTransport) keepAliveLoop() {
 	}
 }
 
-func extractUserIDFromCookie(cookies string) string {
+func telemostSessionCookie(cookies string) string {
 	for _, part := range strings.Split(cookies, ";") {
 		part = strings.TrimSpace(part)
 		if strings.HasPrefix(part, "Session_id=") {
