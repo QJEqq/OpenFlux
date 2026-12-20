@@ -3,6 +3,27 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+**Коротко по-русски.** Канал из нескольких носителей больше не застревает на том, который пропускает только в одну
+сторону. Раньше сторона, чьи записи терялись, слала в такой носитель без срока, хотя рядом был живой запасной. Теперь она
+уходит с него примерно за 30-40 с, а в журнале видно, с какого носителя на какой перешли данные и почему. Каждая сторона
+чинит своё направление: телефону нужна новая сборка приложения, ноде - новое ядро.
+
+### Fixed
+
+- **A session stayed on a carrier that works one way.** Hearing the peer on a carrier was taken for proof that it works. When
+  the service lost what one side wrote, that side sent into it for as long as that lasted, past a working carrier of a lower
+  priority: 0 of 200 packets arrived on a local stand. Now a side sends over the carriers on which the peer answers its own
+  pings, and the pings go on while data is flowing. Each side mends its own direction, so both have to be updated. The
+  message format is unchanged, older builds are understood.
+- **A carrier opened anew does not take its old messages for new ones:** the replay window outlives the replacement.
+
+### Added
+
+- **The log says when the data moves to another carrier,** from which, to which and why, on both sides: six lines at once, then
+  one a minute, with the number of changes left out.
+
 ## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 
 **Коротко по-русски.** Первый выпуск форка: ядро, на котором работают Android-клиент

@@ -98,12 +98,19 @@ encryption wrappers.
 
 A carrier being attached to its document says nothing about the peer's side of
 it, so each side records when the peer was last heard on each carrier (any
-authenticated envelope). Carriers quiet for 10 seconds get a LinkPing, answered
-with a LinkPong on the carrier it arrived on. Once the peer has answered a ping,
-a carrier is live only if the peer was heard on it within 30 seconds; a peer
-that never answers predates keepalive, and liveness stays the carrier's own
-connection state. Data and control use the highest-priority live carrier; flows
-are hashed across carriers only when they share that priority.
+authenticated envelope). Hearing it proves one direction only: a service may lose
+what one side writes and bring what the other does. So each side also sends a
+LinkPing on every carrier about every 10 seconds, whether or not data is flowing,
+and the peer answers with a LinkPong on the carrier it arrived on. Once the peer
+has answered a ping, a side sends over carriers that brought a LinkPong to its own
+LinkPing within 30 seconds. While the peer's data keeps coming over a carrier, an
+answer may be up to 120 seconds late: it stands in line behind the data. A carrier
+that has just come up is given 3 seconds for its first answer. With no such
+carrier a side falls back to those the peer was heard on within 30 seconds, then
+to those that are merely connected. A peer that never answers predates keepalive
+and is judged by being heard. Data and control use the highest-priority carrier of
+those; flows are hashed across carriers only when they share that priority. Each
+side decides for its own direction, so the two may send over different carriers.
 
 ## Control messages
 

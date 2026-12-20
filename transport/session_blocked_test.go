@@ -25,7 +25,7 @@ func TestSessionRoutesAroundABlockedCarrier(t *testing.T) {
 		}
 	}
 	cw["cupsonline"].blocked.Store(true)
-	before := sentCount(cw["avito"])
+	before := settledCount(cw["avito"])
 	want := got.Load() + 5
 	send(5)
 	eventually(t, "data over the carrier that is not blocked", func() bool { return got.Load() >= want })

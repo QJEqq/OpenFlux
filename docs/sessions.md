@@ -21,9 +21,12 @@ connection to the exit plus a Yandex document as the fallback:
   captcha) is retried in the background with backoff.
 - Priority is the failover order: traffic uses the highest-priority transport
   that reaches the peer. Transports with equal priority share flows.
-- A transport counts as working only while the peer is heard on it (quiet ones
-  are pinged), not merely while it is attached to its document. Peers that
-  predate this keep the old behavior.
+- A transport counts as working only while the peer answers pings on it, not
+  merely while it is attached to its document or brings what the peer sends.
+  Peers that answer no pings are judged by being heard.
+- The log says where the data goes and why that changed: `[SESSION] data moves
+  from "boards" to "vyandex": "boards" is silent for 31s; "cupsonline" brings the
+  peer's messages, but has not answered our pings for 30s`.
 - Transports are named after their type. Per-type document URLs:
   `--yandex-url`, `--vyandex-url`, `--boards-url`, `--mailru-url`,
   `--cupsonline-url`; MAX takes `--oneme-token` / `--oneme-uid`. A script
