@@ -8,8 +8,8 @@ All notable changes to the OpenFlux core. Format loosely follows
 **Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
 старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
 Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя, встречу для канала создаёт мастер
-ноды. **У Телемоста формат кадров новый:** клиент и ноду обновляй вместе. После отключения Капс, Авито и Телемост больше
-не остаются в памяти.
+ноды, запросы и страницы не ждут, пока повторится чужой потерянный кусок. **У Телемоста формат кадров новый:** клиент и
+ноду обновляй вместе. После отключения Капс, Авито и Телемост больше не остаются в памяти.
 
 ### Added
 
@@ -47,6 +47,14 @@ All notable changes to the OpenFlux core. Format loosely follows
   messages carries more.
 - **Cups: the queue for the rooms is kept shorter,** so a small request does not wait behind a download for seconds.
 - **Cups: the burst is 200 messages, it was 300.** 300 and then 18 a second are over the site's limit for half a minute.
+- **Telemost: small exchanges go ahead of the downloads.** The media server loses a quarter to a third of what it forwards,
+  and everything behind a lost packet waited for its resend: on a real call a request of 2 KB took 0.6 s, and 2.6 s beside a
+  download. Requests, answers up to 64 KB and ACKs now go ahead of the queue, the first packets of an exchange on several
+  lanes at once, and the other side hands them up without waiting for other connections. Within a connection the order
+  stays. In the same call the request now takes 0.5 s, also beside a download. On a bench with the losses of that call a
+  page of 41 files opens in 7 s instead of 19, beside a download in 9 s instead of 31. It costs about a fifth more
+  traffic. Both sides need it: an older one gets ordinary packets. The idea is that of OpenFluxTeam/OpenFlux
+  (p1neappleXpress); there the size of a packet decides, here how much its connection has sent lately.
 
 ## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 

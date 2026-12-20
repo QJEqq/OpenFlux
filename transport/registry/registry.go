@@ -161,7 +161,9 @@ func newTelemost(url string, params map[string]interface{}, o Options) transport
 	// without Telemost until the node is restarted. The lanes come back by
 	// themselves and join the conference anew when the server has forgotten them.
 	g := yandex.NewTelemostGroup(str("cookies"), url, n, o.IsExit, o.Base)
-	return transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
+	stripe := transport.NewStripedTransportAuto(g.Lanes(), g, maxLanes, auto)
+	stripe.SetOptions(transport.StripeOptions{Urgent: true}) // the SFU loses a third of what it forwards
+	return stripe
 }
 
 // A Telemost carrier starts with telemostLanes lanes and adds one whenever

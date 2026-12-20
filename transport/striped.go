@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"math/bits"
 	mrand "math/rand"
 	"os"
 	"slices"
@@ -81,6 +82,9 @@ type StripedTransport struct {
 
 	healthDeadline time.Duration
 	allDeadSince   time.Time
+
+	urgent     bool        // StripeOptions.Urgent
+	peerUrgent atomic.Bool // the far side knows urgent frames
 }
 
 const maxStripeLanes = 64
@@ -116,7 +120,7 @@ type LossReporter interface {
 // lanes' own filler, which carries no stripe header at all.
 //
 //	data  [0xA7][seq u32][low u32][flag u8][piece]
-//	ctl   [0xA8][JSON {"watch":[lane ids]}]
+//	ctl   [0xA8][JSON {"watch":[lane ids],"urgent":true}]
 //	ack   [0xAE][cum u32][hi u32][n u8][(start u32, count u16) * n]
 //
 // low is the lowest seq the sender still waits to hear about: a receiver that
@@ -245,6 +249,10 @@ type StripeOptions struct {
 	// that takes a second to answer keeps a queue of about a round trip and
 	// must not have it dropped as "standing".
 	CodelTarget, CodelInterval time.Duration
+	// Urgent has the session send small exchanges as urgent frames (urgent.go),
+	// for lanes that lose much of what they carry. It takes lanes that tell the
+	// far side what they watch (WatchSource), and a far side that has it too.
+	Urgent bool
 }
 
 // SetOptions applies o; call it before Start.
@@ -280,6 +288,7 @@ func (s *StripedTransport) SetOptions(o StripeOptions) {
 		s.snd.lane[i].deadAfter = o.DeadAfter
 	}
 	s.healthDeadline = o.HealthDeadline
+	s.urgent = o.Urgent
 }
 
 // SetHealthDeadline sets the deadline after which the stripe closes itself if
@@ -454,14 +463,16 @@ func (s *StripedTransport) Stop() error {
 
 // Send queues a frame for the lanes. It never blocks: a full queue drops, and
 // TCP above sees an ordinary loss.
-func (s *StripedTransport) Send(data []byte) error {
+func (s *StripedTransport) Send(data []byte) error { return s.send(data, nil) }
+
+func (s *StripedTransport) send(data []byte, u *Urgent) error {
 	if !s.IsConnected() {
 		return fmt.Errorf("striped: no connected lane")
 	}
 	if len(data) == 0 {
 		return nil
 	}
-	if !s.snd.enqueue(data) {
+	if !s.snd.enqueueAs(data, u) {
 		s.dropped.Add(1)
 		return nil
 	}
@@ -581,10 +592,9 @@ func (s *StripedTransport) onLane(lane int, b []byte) {
 		return
 	}
 	if len(b) > 1 && b[0] == stripeCtlMagic {
-		var m struct {
-			Watch []string `json:"watch"`
-		}
+		var m stripeCtl
 		if json.Unmarshal(b[1:], &m) == nil {
+			s.peerUrgent.Store(m.Urgent)
 			w := make(map[string]bool, len(m.Watch))
 			for _, id := range m.Watch {
 				w[id] = true
@@ -670,6 +680,12 @@ func (s *StripedTransport) Stats() TransportStats {
 	return st
 }
 
+// stripeCtl is the body of a ctl frame.
+type stripeCtl struct {
+	Watch  []string `json:"watch"`            // the far side's lanes we are subscribed to
+	Urgent bool     `json:"urgent,omitempty"` // we know urgent frames
+}
+
 // watchLoop tells the far side, every second and on every lane, which of its
 // lanes we are subscribed to.
 func (s *StripedTransport) watchLoop() {
@@ -686,7 +702,7 @@ func (s *StripedTransport) watchLoop() {
 		if len(ids) == 0 {
 			continue
 		}
-		body, _ := json.Marshal(map[string][]string{"watch": ids})
+		body, _ := json.Marshal(stripeCtl{Watch: ids, Urgent: s.urgent})
 		frame := append([]byte{stripeCtlMagic}, body...)
 		lanes, _ := s.snapshotLanes()
 		for _, l := range lanes {
@@ -727,6 +743,7 @@ func (s *StripedTransport) statsLoop() {
 			}
 		}
 		d, sk, late, buffered, gaps := s.ro.snapshot()
+		ss := s.snd.snapshot()
 		loss, _ := s.uplinkLoss()
 		s.watchMu.Lock()
 		nw := len(s.watched)
@@ -734,7 +751,6 @@ func (s *StripedTransport) statsLoop() {
 			nw = -1
 		}
 		s.watchMu.Unlock()
-		ss := s.snd.snapshot()
 		var per []string
 		for i := range lanes {
 			if i >= maxStripeLanes {
@@ -756,10 +772,10 @@ func (s *StripedTransport) statsLoop() {
 		}
 		utils.Packetf("[STRIPE] per-lane %s | arrival gaps 1:%d 2-3:%d 4-7:%d 8-15:%d 16-31:%d 32-63:%d 64-127:%d 128+:%d",
 			strings.Join(per, " "), gaps[0], gaps[1], gaps[2], gaps[3], gaps[4], gaps[5], gaps[6], gaps[7])
-		utils.Packetf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | uplinkLoss=%.1f%%",
+		utils.Packetf("[STRIPE] farWatches=%d lanes up=%d/%d | rx delivered=%d skipped=%d late=%d buffered=%d acks=%d | tx pieces=%d rtx=%d (rto %d) dups=%d gaveUp=%d inflight=%d queue=%dKB/%dms codelDrop=%d sendDropped=%d acks=%d srtt=%s rto=%s | urgent rx=%d tx=%d copies=%d | uplinkLoss=%.1f%%",
 			nw, up, len(lanes), d, sk, late, buffered, s.ackSent.Load(),
 			ss.pieces, ss.rtx, ss.rtxTimeout, ss.dups, ss.gaveUp, ss.inflight, ss.queueBytes/1024, ss.queueDelay.Milliseconds(), ss.codelDrops, s.dropped.Load(), s.ackRecv.Load(),
-			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), loss*100)
+			ss.srtt.Round(time.Millisecond), ss.rto.Round(time.Millisecond), s.ro.fedCount(), ss.urgent, ss.urgentCopied, loss*100)
 	}
 }
 
@@ -905,11 +921,24 @@ type sender struct {
 	cur        []byte // the rest of the frame being cut into pieces
 	curStarted bool
 
-	codelFirstAbove time.Time
-	codelDropping   bool
-	codelDropNext   time.Time
-	codelCount      int
-	codelDrops      uint64
+	codel      codelState
+	codelDrops uint64
+
+	// Urgent frames (urgent.go): they go ahead of queue.
+	fast                     []queuedFrame
+	fastBytes                int
+	fastCodel                codelState
+	owed                     int     // bytes the transfers may send ahead of fast (dequeue)
+	curUrgent                *Urgent // how cur travels; nil: an ordinary frame
+	curAfter                 uint16  // see pieceFast
+	curSpare                 bool
+	plainEnd                 uint32            // the last piece of an ordinary frame
+	streamEnd                map[uint16]uint32 // the last piece of each stream's last frame
+	inTurn                   map[uint16]int    // frames of a stream that wait in queue (behind)
+	urgent                   []uint32          // urgent pieces in flight
+	spareTok                 float64           // see paySpare
+	spareAt                  time.Time
+	urgentSent, urgentCopied uint64
 
 	seq       uint32 // last seq handed out
 	low       uint32 // lowest seq not yet acked
@@ -964,8 +993,9 @@ func (q *sender) piece() int {
 }
 
 type queuedFrame struct {
-	b  []byte
-	at time.Time
+	b      []byte
+	at     time.Time
+	urgent *Urgent // nil: an ordinary frame
 }
 
 // txEntry is a piece in flight.
@@ -982,6 +1012,13 @@ type txEntry struct {
 	at      time.Time
 	born    time.Time // when it first left
 	tries   uint8
+
+	// A piece of an urgent frame goes out in rounds (urgent.go): round are the
+	// lanes that have had this one, sentOn all that had it since it was (re)sent.
+	urgent, spare bool
+	rounds        uint8
+	roundAt       time.Time
+	round, sentOn uint64
 }
 
 // txRingSize bounds the pieces in flight (about 2 s at 11 full lanes).
@@ -989,6 +1026,7 @@ const txRingSize = 1 << 15
 
 func (q *sender) init() {
 	q.ring = make([]txEntry, txRingSize)
+	q.streamEnd, q.inTurn = map[uint16]uint32{}, map[uint16]int{}
 	// A random first seq, so a restarted sender is far from the window the
 	// receiver still keeps for its previous run.
 	q.seq = mrand.Uint32()
@@ -996,14 +1034,24 @@ func (q *sender) init() {
 }
 
 // enqueue adds a frame to the send queue; false if the queue is full.
-func (q *sender) enqueue(b []byte) bool {
+func (q *sender) enqueue(b []byte) bool { return q.enqueueAs(b, nil) }
+
+func (q *sender) enqueueAs(b []byte, u *Urgent) bool {
 	cp := append([]byte(nil), b...)
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if q.queueBytes+len(cp) > sendQueueLimit {
+	if q.queueBytes+q.fastBytes+len(cp) > sendQueueLimit {
 		return false
 	}
-	q.queue = append(q.queue, queuedFrame{b: cp, at: time.Now()})
+	if u != nil && (u.InTurn || q.inTurn[u.Stream] > 0) {
+		u = q.behind(u)
+	}
+	f := queuedFrame{b: cp, at: time.Now(), urgent: u}
+	if u.fast() {
+		q.enqueueUrgent(f)
+		return true
+	}
+	q.queue = append(q.queue, f)
 	q.queueBytes += len(cp)
 	return true
 }
@@ -1032,6 +1080,9 @@ func (q *sender) forget() {
 	q.low = q.seq + 1
 	q.rtxQ = q.rtxQ[:0]
 	q.queue, q.queueBytes = nil, 0
+	q.fast, q.fastBytes, q.urgent = nil, 0, nil
+	clear(q.streamEnd)
+	clear(q.inTurn)
 	q.cur, q.curStarted = nil, false
 	q.ack, q.probing = nil, false
 }
@@ -1084,6 +1135,10 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 		}
 		ls.probeAt = now
 		max = len(out) + 1 // one new piece: if it arrives, the lane is back
+	} else if len(q.urgent) > 0 {
+		n := len(out)
+		out = q.urgentCopies(i, max, now, true, out)
+		ls.tokens -= float64(len(out) - n) // as above
 	}
 	start := len(out)
 	if !dead && len(q.rtxQ) > 0 {
@@ -1112,6 +1167,10 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 				utils.Debugf("[STRIPE] seq %d: 4th send, now on lane %d (was lane %d, %s ago)", sq, i, e.lane, now.Sub(e.at).Round(time.Millisecond))
 			}
 			q.stamp(e, i, now)
+			if e.urgent {
+				e.spare = q.paySpare(now)
+				e.begin(i, now)
+			}
 			q.rtx++
 			out = append(out, e.buf)
 		}
@@ -1134,6 +1193,14 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 		e := &q.ring[q.seq%txRingSize]
 		*e = txEntry{seq: q.seq, buf: buf, ok: true, tries: 1, born: now}
 		q.stamp(e, i, now)
+		if u := q.curUrgent; u.fast() {
+			q.urgentSent++
+			if u.Stream != NoStream { // a bare ACK is not worth a copy
+				e.urgent, e.spare = true, q.curSpare
+				e.begin(i, now)
+				q.urgent = append(q.urgent, q.seq)
+			}
+		}
 		q.pieces++
 		out = append(out, buf)
 	}
@@ -1145,6 +1212,11 @@ func (q *sender) pull(i, max int, now time.Time) [][]byte {
 	ls.sentN(len(out)-start, len(out) >= max, now)
 	if probe && len(out) > start {
 		q.probedAt = now
+	}
+	if len(out) < max && !dead && len(q.urgent) > 0 {
+		n := len(out)
+		out = q.urgentCopies(i, max, now, false, out)
+		ls.tokens -= float64(len(out) - n)
 	}
 	return out
 }
@@ -1169,7 +1241,7 @@ func (q *sender) duplicates(i, max int, now time.Time, out [][]byte) [][]byte {
 	for x := q.low; seqBefore(x, q.seq+1) && len(out) < max && scanned < 512; x++ {
 		scanned++
 		e := &q.ring[x%txRingSize]
-		if !e.ok || e.seq != x || e.queued || e.dups > 0 || int(e.lane) == i || now.Sub(e.at) < overdue {
+		if !e.ok || e.seq != x || e.queued || e.urgent || e.dups > 0 || int(e.lane) == i || now.Sub(e.at) < overdue {
 			continue
 		}
 		e.dups, e.dupAt = e.dups+1, now
@@ -1282,84 +1354,133 @@ func (q *sender) nextPiece(now time.Time) []byte {
 		if !ok {
 			return nil
 		}
-		q.cur, q.curStarted = f, false
+		q.cur, q.curStarted, q.curUrgent = f.b, false, f.urgent
+		if f.urgent.fast() {
+			q.startUrgent(f.urgent, now)
+		}
 	}
-	n := len(q.cur)
-	if n > q.piece() {
-		n = q.piece()
+	head, flag := 1, byte(0)
+	if q.curUrgent.fast() {
+		head, flag = pieceFastHeader, pieceFast
+	} else {
+		q.plainEnd = q.seq + 1 // the seq this piece gets
 	}
-	flag := byte(0)
+	n := min(len(q.cur), q.piece()+1-head)
 	if q.curStarted {
 		flag |= pieceCont
 	}
 	if n < len(q.cur) {
 		flag |= pieceMore
 	}
-	p := make([]byte, 1+n)
+	p := make([]byte, head+n)
 	p[0] = flag
-	copy(p[1:], q.cur[:n])
+	if q.curUrgent.fast() {
+		binary.BigEndian.PutUint16(p[1:], q.curAfter)
+	}
+	copy(p[head:], q.cur[:n])
 	q.cur, q.curStarted = q.cur[n:], true
 	if len(q.cur) == 0 {
 		q.cur = nil
+		if u := q.curUrgent; u != nil && u.Stream != NoStream {
+			q.streamEnd[u.Stream] = q.seq + 1
+		}
 	}
 	return p
 }
 
-// dequeue takes the oldest frame, dropping at the head as CoDel (RFC 8289)
-// says when frames have waited too long for too long.
-func (q *sender) dequeue(now time.Time) ([]byte, bool) {
-	for len(q.queue) > 0 {
-		f := q.queue[0]
-		q.queue[0] = queuedFrame{}
-		q.queue = q.queue[1:]
-		q.queueBytes -= len(f.b)
-		if q.codelShouldDrop(now.Sub(f.at), now) {
+// dequeue takes the frame that goes next: an urgent one if there is any. But
+// while both wait the ordinary ones keep a quarter of the bytes, or exchanges
+// enough to fill the lanes would stop a transfer for good. Such a frame has to
+// be older than all the urgent ones: a flow's first packets may be among them.
+func (q *sender) dequeue(now time.Time) (queuedFrame, bool) {
+	if len(q.fast) == 0 || len(q.queue) == 0 {
+		q.owed = 0
+	} else if q.owed >= len(q.queue[0].b) {
+		if f, ok := q.pop(&q.queue, &q.queueBytes, &q.codel, now, q.fastSince()); ok {
+			q.owed = max(q.owed-len(f.b), 0)
+			return f, true
+		}
+	}
+	if f, ok := q.pop(&q.fast, &q.fastBytes, &q.fastCodel, now, time.Time{}); ok {
+		q.owed += len(f.b) / 3
+		return f, true
+	}
+	return q.pop(&q.queue, &q.queueBytes, &q.codel, now, time.Time{})
+}
+
+// codelState is what CoDel remembers of a queue.
+type codelState struct {
+	firstAbove time.Time
+	dropping   bool
+	dropNext   time.Time
+	count      int
+}
+
+// pop takes the oldest frame of a queue, dropping at the head as CoDel (RFC 8289)
+// says when frames have waited too long for too long. With older set it takes
+// none but a frame that came before that.
+func (q *sender) pop(queue *[]queuedFrame, bytes *int, c *codelState, now, older time.Time) (queuedFrame, bool) {
+	for len(*queue) > 0 {
+		f := (*queue)[0]
+		if !older.IsZero() && !f.at.Before(older) {
+			return queuedFrame{}, false
+		}
+		(*queue)[0] = queuedFrame{}
+		*queue = (*queue)[1:]
+		*bytes -= len(f.b)
+		if f.urgent != nil && f.urgent.InTurn {
+			q.leftTurn(f.urgent.Stream)
+		}
+		if f.urgent.fast() && f.urgent.Spare {
+			return f, true // it went past those that wait: its own wait says nothing
+		}
+		if q.codelShouldDrop(c, *bytes, now.Sub(f.at), now) {
 			q.codelDrops++
 			continue
 		}
-		return f.b, true
+		return f, true
 	}
-	q.codelFirstAbove = time.Time{}
-	q.codelDropping = false
-	return nil, false
+	c.firstAbove = time.Time{}
+	c.dropping = false
+	return queuedFrame{}, false
 }
 
-func (q *sender) codelShouldDrop(sojourn time.Duration, now time.Time) bool {
+func (q *sender) codelShouldDrop(c *codelState, queued int, sojourn time.Duration, now time.Time) bool {
 	okToDrop := false
-	if sojourn < q.cTarget() || q.queueBytes < 2*q.piece() {
-		q.codelFirstAbove = time.Time{}
-	} else if q.codelFirstAbove.IsZero() {
-		q.codelFirstAbove = now.Add(q.cInterval())
-	} else if !now.Before(q.codelFirstAbove) {
+	if sojourn < q.cTarget() || queued < 2*q.piece() {
+		c.firstAbove = time.Time{}
+	} else if c.firstAbove.IsZero() {
+		c.firstAbove = now.Add(q.cInterval())
+	} else if !now.Before(c.firstAbove) {
 		okToDrop = true
 	}
-	if q.codelDropping {
+	if c.dropping {
 		if !okToDrop {
-			q.codelDropping = false
+			c.dropping = false
 			return false
 		}
-		if !now.Before(q.codelDropNext) {
-			q.codelCount++
-			q.codelDropNext = q.codelControl(q.codelDropNext)
+		if !now.Before(c.dropNext) {
+			c.count++
+			c.dropNext = q.codelControl(c, c.dropNext)
 			return true
 		}
 		return false
 	}
 	if okToDrop {
-		q.codelDropping = true
-		if q.codelCount > 2 && now.Sub(q.codelDropNext) < 16*q.cInterval() {
-			q.codelCount -= 2
+		c.dropping = true
+		if c.count > 2 && now.Sub(c.dropNext) < 16*q.cInterval() {
+			c.count -= 2
 		} else {
-			q.codelCount = 1
+			c.count = 1
 		}
-		q.codelDropNext = q.codelControl(now)
+		c.dropNext = q.codelControl(c, now)
 		return true
 	}
 	return false
 }
 
-func (q *sender) codelControl(t time.Time) time.Time {
-	return t.Add(time.Duration(float64(q.cInterval()) / math.Sqrt(float64(q.codelCount))))
+func (q *sender) codelControl(c *codelState, t time.Time) time.Time {
+	return t.Add(time.Duration(float64(q.cInterval()) / math.Sqrt(float64(c.count))))
 }
 
 // onAck applies an ack; true if it queued retransmissions.
@@ -1392,6 +1513,17 @@ func (q *sender) onAck(b []byte, now time.Time) bool {
 		q.delivered++
 		q.probing = false
 		d := now.Sub(e.at)
+		if e.copied() {
+			// One of the lanes that carried an urgent piece brought it. They all
+			// count as alive; what they lose the other pieces tell.
+			for m := e.sentOn; m != 0; m &= m - 1 {
+				q.lane[bits.TrailingZeros64(m)].got(now)
+			}
+			if e.tries == 1 && e.rounds == 1 && (sample == 0 || d < sample) {
+				sample = d
+			}
+			return
+		}
 		// Which copy came in is unknown when there were several: a resent
 		// piece acked sooner than a round trip after the resend came in on
 		// its earlier copy, and crediting its lane with the resend would make
@@ -1510,7 +1642,7 @@ func (q *sender) detectLocked(now time.Time) bool {
 			q.probing = false
 			continue
 		}
-		if e.queued {
+		if e.queued || (e.copied() && now.Sub(e.dupAt) < q.srtt+2*ackInterval) { // a copy may still make it
 			continue
 		}
 		byLane := q.laneAck[e.lane] > e.laneIdx+laneReorderSlack
@@ -1523,7 +1655,11 @@ func (q *sender) detectLocked(now time.Time) bool {
 		}
 		q.lane[e.lane].lostOne()
 		e.queued = true
-		q.rtxQ = append(q.rtxQ, x)
+		if e.urgent {
+			q.rtxQ = slices.Insert(q.rtxQ, 0, x)
+		} else {
+			q.rtxQ = append(q.rtxQ, x)
+		}
 		added = true
 	}
 	// What was given up on or acked out of order no longer holds the window.
@@ -1596,13 +1732,19 @@ func (q *sender) anyDead(n int, now time.Time) bool {
 func (q *sender) backlogged() bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	return len(q.queue) > 0 && time.Since(q.queue[0].at) >= busyDelay
+	for _, w := range [][]queuedFrame{q.queue, q.fast} {
+		if len(w) > 0 && time.Since(w[0].at) >= busyDelay {
+			return true
+		}
+	}
+	return false
 }
 
 const busyDelay = 30 * time.Millisecond
 
 type senderStats struct {
 	pieces, rtx, rtxTimeout, codelDrops, dups, gaveUp uint64
+	urgent, urgentCopied                              uint64
 	inflight, queueBytes                              int
 	queueDelay, srtt, rto                             time.Duration
 	laneLoss, laneRate                                [maxStripeLanes]float64
@@ -1616,7 +1758,8 @@ func (q *sender) snapshot() senderStats {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	st := senderStats{pieces: q.pieces, rtx: q.rtx, rtxTimeout: q.rtxTime, codelDrops: q.codelDrops, dups: q.dupSent, gaveUp: q.gaveUp,
-		inflight: int(q.seq + 1 - q.low), queueBytes: q.queueBytes, srtt: q.srtt, rto: q.rto()}
+		urgent: q.urgentSent, urgentCopied: q.urgentCopied,
+		inflight: int(q.seq + 1 - q.low), queueBytes: q.queueBytes + q.fastBytes, srtt: q.srtt, rto: q.rto()}
 	for i := range q.lane {
 		st.laneLoss[i], st.laneRate[i], st.laneDead[i] = q.lane[i].loss, q.lane[i].rate, q.lane[i].dead(time.Now())
 		st.laneWin[i], st.laneFlight[i], st.laneRTT[i] = q.lane[i].win, q.laneInflight(i), q.lane[i].lrtt
@@ -1647,6 +1790,9 @@ type reorderBuffer struct {
 	replaced  []uint32  // where the runs before that one stood, the latest last
 	onRestart func()    // called, with mu held, when the peer turns out restarted
 
+	fed   uint64              // urgent frames handed up out of turn (urgent.go)
+	waits map[uint32][]uint32 // piece -> the urgent frames that go up after it
+
 	delivered, skipped, late uint64
 	gaps                     [8]uint64 // runs of seqs jumped over on arrival: 1, 2-3, 4-7, ... 128+
 }
@@ -1656,6 +1802,7 @@ type reorderSlot struct {
 	data []byte
 	at   time.Time
 	ok   bool
+	fed  bool // gone up out of turn (feedLocked)
 }
 
 const reorderWindow = txRingSize
@@ -1678,7 +1825,7 @@ type reorderOut struct {
 // newReorderBuffer delivers the in-order frames from its own goroutine until done is closed (nil: never), which
 // is the stripe's Stop: without it the goroutine, and the stripe it holds, outlived every stripe.
 func newReorderBuffer(deliver func([]byte, bool), done <-chan struct{}) *reorderBuffer {
-	r := &reorderBuffer{ring: make([]reorderSlot, reorderWindow), out: make(chan reorderOut, 8192), done: done}
+	r := &reorderBuffer{ring: make([]reorderSlot, reorderWindow), out: make(chan reorderOut, 8192), done: done, waits: map[uint32][]uint32{}}
 	go func() {
 		for {
 			select {
@@ -1758,6 +1905,9 @@ func (r *reorderBuffer) push(seq, low uint32, data []byte) {
 		r.hi = seq
 	}
 	r.drainLocked()
+	if isUrgent(data) && !seqBefore(seq, r.next) {
+		r.feedLocked(seq)
+	}
 }
 
 // follows reports whether seq belongs to the run being received.
@@ -1772,6 +1922,7 @@ func (r *reorderBuffer) resyncLocked(seq, low uint32) {
 	for i := range r.ring {
 		r.ring[i] = reorderSlot{}
 	}
+	clear(r.waits)
 	r.count, r.gapNext = 0, true
 	if len(r.replaced) == maxReplacedRuns {
 		r.replaced = slices.Delete(r.replaced, 0, 1)
@@ -1799,18 +1950,30 @@ func (r *reorderBuffer) drainLocked() {
 		if !sl.ok || sl.seq != r.next {
 			return
 		}
-		b := sl.data
+		b, fed := sl.data, sl.fed
 		*sl = reorderSlot{}
 		r.count--
 		r.next++
 		r.delivered++
-		select {
-		case r.out <- reorderOut{b: b, gap: r.gapNext}:
-		case <-r.done:
-			// The stripe stopped: nobody delivers any more, and a full out must not hold the lock.
+		if fed {
+			continue
+		}
+		if !r.emit(reorderOut{b: inTurn(b), gap: r.gapNext}) {
 			return
 		}
 		r.gapNext = false
+		r.passedLocked(r.next - 1)
+	}
+}
+
+// emit passes a frame to the delivery goroutine; false once the stripe has stopped:
+// nobody delivers any more, and a full out must not hold the lock.
+func (r *reorderBuffer) emit(o reorderOut) bool {
+	select {
+	case r.out <- o:
+		return true
+	case <-r.done:
+		return false
 	}
 }
 
@@ -1831,6 +1994,7 @@ func (r *reorderBuffer) skipToLocked(s uint32) {
 		r.gapNext = true
 		r.next = s
 		r.gen++
+		r.releaseLocked()
 	}
 	r.drainLocked()
 }
@@ -1906,6 +2070,13 @@ func (r *reorderBuffer) snapshot() (delivered, skipped, late uint64, buffered in
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.delivered, r.skipped, r.late, r.count, r.gaps
+}
+
+// fedCount is how many urgent frames went up out of turn.
+func (r *reorderBuffer) fedCount() uint64 {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.fed
 }
 
 func btoi(b bool) time.Duration {

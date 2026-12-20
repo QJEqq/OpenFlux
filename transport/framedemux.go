@@ -107,6 +107,9 @@ func (s *demuxSide) Stop() error {
 
 func (s *demuxSide) Send(p []byte) error { return s.d.raw.Send(p) }
 
+// SendUrgent passes an urgent frame on (UrgentSender).
+func (s *demuxSide) SendUrgent(p []byte, u Urgent) error { return sendUrgent(s.d.raw, p, u) }
+
 // SendWithHeadroom passes a record built with room for the carrier's header
 // on (HeadroomSender), or hands the carrier the payload alone.
 func (s *demuxSide) SendWithHeadroom(buf []byte) error {

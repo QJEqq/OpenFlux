@@ -128,6 +128,7 @@ type transportLink struct {
 	demux     *frameDemux
 	encrypted *EncryptedTransport
 	batched   *BatchedTransport
+	sorter    *flowSorter // what goes as urgent frames; nil: the carrier knows none
 	priority  int
 
 	// The classic pipeline on the same carrier, nil unless SetClassic:
@@ -224,6 +225,9 @@ func (s *Session) newLink(name string, raw Transport, secret, context string, pr
 		cheap = c.CheapBytes()
 	}
 	link.batched.gate.cheapBytes = cheap
+	if u, ok := raw.(UrgentCarrier); ok {
+		link.sorter = &flowSorter{carrier: u}
+	}
 	if classic != ClassicOff {
 		link.classicCodec = NewCodecTransport(d.side(false), codec, !s.exit)
 		link.classicEnc = enc.SharingKeys(link.classicCodec)
@@ -1197,6 +1201,11 @@ func (s *Session) send(p []byte, raw []byte) error {
 	n := s.cntDataSent.Add(1)
 	if n == 1 || n%100 == 0 {
 		utils.Debugf("[SESSION] send IPv4 #%d seq=%d via %q size=%d proto=%d", n, seq, chosen.name, len(p), p[9])
+	}
+	if chosen.sorter != nil {
+		if u, ok := chosen.sorter.sort(p, key, time.Now()); ok {
+			return chosen.batched.sendUrgent(raw, u)
+		}
 	}
 	return chosen.batched.SendOwned(raw)
 }

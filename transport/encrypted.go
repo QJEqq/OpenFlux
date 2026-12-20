@@ -458,7 +458,12 @@ func (e *EncryptedTransport) WaitSendSlot(stop <-chan struct{}) bool {
 	return false
 }
 
-func (e *EncryptedTransport) Send(data []byte) error {
+func (e *EncryptedTransport) Send(data []byte) error { return e.send(data, nil) }
+
+// SendUrgent is Send for an urgent frame (UrgentSender).
+func (e *EncryptedTransport) SendUrgent(data []byte, u Urgent) error { return e.send(data, &u) }
+
+func (e *EncryptedTransport) send(data []byte, u *Urgent) error {
 	r := e.ring
 	keys := r.sendKeys()
 	// The record is built in one buffer: header, nonce, then the sealed data.
@@ -466,6 +471,7 @@ func (e *EncryptedTransport) Send(data []byte) error {
 	// buffer with room for its header in front and keeps it.
 	head := 0
 	hs, headroom := e.Transport.(HeadroomSender)
+	headroom = headroom && u == nil
 	if headroom {
 		head = RecordHeadroom
 	}
@@ -503,9 +509,12 @@ func (e *EncryptedTransport) Send(data []byte) error {
 	}
 
 	var err error
-	if headroom {
+	switch {
+	case headroom:
 		err = hs.SendWithHeadroom(packet)
-	} else {
+	case u != nil:
+		err = sendUrgent(e.Transport, packet, *u)
+	default:
 		err = e.Transport.Send(packet)
 	}
 	if err != nil {
