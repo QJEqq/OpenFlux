@@ -347,30 +347,34 @@ func TestSessionLeavesACarrierThatWorksOneWay(t *testing.T) {
 
 // Data from the peer is no reason to leave the pings out: it proves the peer's direction.
 func TestSessionPingsWhileDataFlows(t *testing.T) {
-	inBubble(t, func(t *testing.T) {
-		n := newLineNet(t, mixedCarriers...)
-		n.start()
-		for range 2 * 60 * 20 {
-			_ = n.phone.Send(testIPv4(40, 6))
-			_ = n.node.Send(testIPv4(40, 6))
-			time.Sleep(50 * time.Millisecond)
-			if time.Since(n.began) < time.Second {
-				continue
-			}
-			for _, s := range []*Session{n.phone, n.node} {
-				for _, c := range mixedCarriers {
-					if age := time.Since(proof(s, c.name).answered); age > s.keepaliveInterval+3*time.Second {
-						t.Fatalf("exit=%v: no ping was answered on %q for %v", s.exit, c.name, age)
+	// Once with boards alone: beside idle carriers it would be pinged along with them.
+	for _, carriers := range [][]lineCarrier{mixedCarriers, mixedCarriers[:1]} {
+		inBubble(t, func(t *testing.T) {
+			n := newLineNet(t, carriers...)
+			n.start()
+			for range 2 * 60 * 20 {
+				_ = n.phone.Send(testIPv4(40, 6))
+				_ = n.node.Send(testIPv4(40, 6))
+				time.Sleep(50 * time.Millisecond)
+				if time.Since(n.began) < time.Second {
+					continue
+				}
+				for _, s := range []*Session{n.phone, n.node} {
+					for _, c := range carriers {
+						if age := time.Since(proof(s, c.name).answered); age > s.keepaliveInterval+3*time.Second {
+							t.Fatalf("exit=%v, %d carriers: no ping was answered on %q for %v", s.exit, len(carriers), c.name, age)
+						}
 					}
 				}
 			}
-		}
-	})
+		})
+	}
 }
 
 // A peer that answers no pings (it predates them) is judged by being heard, as before.
 func TestSessionWithAPeerThatAnswersNoPings(t *testing.T) {
 	inBubble(t, func(t *testing.T) {
+		lines := journal(t)
 		n := newLineNet(t, mixedCarriers...)
 		n.node.noPong = true
 		n.start()
@@ -385,6 +389,10 @@ func TestSessionWithAPeerThatAnswersNoPings(t *testing.T) {
 		time.Sleep(31 * time.Second)
 		if over := n.phone.ActiveTransport(); over != "cupsonline" {
 			t.Fatalf("the phone sends over %q, want cupsonline", over)
+		}
+		// That such a peer gives no answers is no news for the journal.
+		if got := lines(); len(got) != 4 || slices.ContainsFunc(got, func(l string) bool { return strings.Contains(l, "on no carrier") }) {
+			t.Fatalf("the journal says\n%s", strings.Join(got, "\n"))
 		}
 	})
 }
