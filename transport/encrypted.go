@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -633,6 +635,15 @@ func (e *EncryptedTransport) rememberNonce(nonce []byte) bool {
 		delete(e.seen, oldest)
 	}
 	return true
+}
+
+// continueReplayWindow makes e refuse what old has accepted, the pipeline it takes
+// over from on the same carrier: a carrier opened anew may show its last messages
+// once more. Call before Start, with old stopped.
+func (e *EncryptedTransport) continueReplayWindow(old *EncryptedTransport) {
+	old.seenMu.Lock()
+	defer old.seenMu.Unlock()
+	e.seen, e.seenOrder = maps.Clone(old.seen), slices.Clone(old.seenOrder)
 }
 
 // CryptoStats returns the diagnostic counters.

@@ -10,15 +10,27 @@ All notable changes to the OpenFlux core. Format loosely follows
 Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя, встречу для канала создаёт мастер
 ноды, запросы и страницы не ждут, пока повторится чужой потерянный кусок. **У Телемоста формат кадров новый:** клиент и
 ноду обновляй вместе. После отключения Капс, Авито и Телемост больше не остаются в памяти.
+Канал из нескольких носителей больше не застревает на том, который пропускает только в одну сторону. Раньше сторона, чьи
+записи терялись, слала в такой носитель без срока, хотя рядом был живой запасной. Теперь она уходит с него примерно за
+30-40 с, а в журнале видно, с какого носителя на какой перешли данные и почему. Каждая сторона чинит своё направление:
+телефону нужна новая сборка приложения, ноде - новое ядро.
 
 ### Added
 
 - **The node wizard makes a Telemost meeting** (`createTelemost`) on the operator's account, as it does boards and documents.
   Both ends of the channel join it by its link as guests; the sign-in stays with the panel. The link is tried as a guest
   before it is returned.
+- **The log says when the data moves to another carrier,** from which, to which and why, on both sides: six lines at once, then
+  one a minute, with the number of changes left out.
 
 ### Fixed
 
+- **A session stayed on a carrier that works one way.** Hearing the peer on a carrier was taken for proof that it works. When
+  the service lost what one side wrote, that side sent into it for as long as that lasted, past a working carrier of a lower
+  priority: 0 of 200 packets arrived on a local stand. Now a side sends over the carriers on which the peer answers its own
+  pings, and the pings go on while data is flowing. Each side mends its own direction, so both have to be updated. The
+  message format is unchanged, older builds are understood.
+- **A carrier opened anew does not take its old messages for new ones:** the replay window outlives the replacement.
 - **Telemost: the fixes of OpenFluxTeam/OpenFlux 0.18** (damnurmum, Meepo, p1neappleXpress). A conference is created with the
   account's cookies alone, it used to answer 401. A lane that the media server rejects joins again. VP8 inter-frames and
   several packets to a frame, a publish clock of 100 frames a second. The node and the client need the same frames: update

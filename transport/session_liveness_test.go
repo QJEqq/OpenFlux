@@ -27,6 +27,18 @@ func sentCount(w *startCountingWire) int {
 	return len(w.packets)
 }
 
+// settledCount is sentCount once the handshake and the first pings are over.
+func settledCount(w *startCountingWire) int {
+	for n := sentCount(w); ; {
+		time.Sleep(50 * time.Millisecond)
+		m := sentCount(w)
+		if m == n {
+			return n
+		}
+		n = m
+	}
+}
+
 func startPair(t *testing.T, client, exit *Session) {
 	t.Helper()
 	if err := exit.Start(); err != nil {
@@ -75,7 +87,7 @@ func TestSessionPrefersHigherPriorityCarrier(t *testing.T) {
 	exit.Receive(func([]byte) { got.Add(1) })
 	startPair(t, client, exit)
 
-	before := sentCount(cw["yandex"])
+	before := settledCount(cw["yandex"])
 	for i := 0; i < 5; i++ {
 		if err := client.Send(testIPv4(40, 6)); err != nil {
 			t.Fatal(err)

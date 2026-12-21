@@ -2,6 +2,7 @@ package transport
 
 import (
 	"fmt"
+	"time"
 
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -57,7 +58,12 @@ func (s *Session) AddTransportPostStart(name string, raw Transport, secret, cont
 	s.mu.Lock()
 	s.links[name] = link
 	s.order = insertByPriority(s.order, name, link.priority, s.links)
+	link.try(time.Now(), s.trialTime())
+	ready := s.ready
 	s.mu.Unlock()
+	if ready {
+		s.ping([]*transportLink{link})
+	}
 
 	utils.Debugf("[SESSION] transport %q added post-start (priority=%d)", name, priority)
 	return nil

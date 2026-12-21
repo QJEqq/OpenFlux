@@ -49,6 +49,7 @@ type Session struct {
 
 	// pinned is the carrier the user chose to send through (SetPinnedCarrier); "" lets the priorities decide.
 	pinned string
+	route  routeLog // where the data goes, for the journal
 
 	dataCallback    func([]byte)
 	controlCallback ControlHandler
@@ -140,6 +141,7 @@ type transportLink struct {
 	started   bool
 	lastHeard time.Time
 	dead      bool
+	linkProof // whether what this side sends over it arrives
 }
 
 // SetClassic lets this Session also speak the classic layering: a client
@@ -360,6 +362,7 @@ func (s *Session) ReplaceTransport(name string, raw Transport, secret, context s
 	// arriving mid-swap is never routed to a half-stopped carrier.
 	if old != nil {
 		old.stop()
+		link.encrypted.continueReplayWindow(old.encrypted)
 	}
 
 	if !started {
@@ -588,6 +591,7 @@ func (s *Session) startLink(link *transportLink) error {
 	ready := s.ready
 	if !stopped {
 		link.started = true
+		link.try(time.Now(), s.trialTime())
 	}
 	s.mu.Unlock()
 	if stopped {
@@ -598,7 +602,7 @@ func (s *Session) startLink(link *transportLink) error {
 	// was passed) is probed at once: the pong marks it heard, instead of it
 	// waiting for the next keepalive tick.
 	if ready {
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPing, nil) }()
+		go s.ping([]*transportLink{link})
 	}
 	return nil
 }
@@ -726,41 +730,36 @@ func (s *Session) helloLoop() {
 	}
 }
 
+// keepaliveLoop pings the carriers and looks, ten times as often, whether one has
+// come back and whether the data goes another way now.
 func (s *Session) keepaliveLoop() {
 	defer s.wg.Done()
 	tick := time.NewTicker(s.keepaliveInterval)
 	defer tick.Stop()
+	look := time.NewTicker(s.keepaliveInterval / 10)
+	defer look.Stop()
 	for {
+		ticked := false
 		select {
 		case <-s.done:
 			return
 		case <-tick.C:
+			ticked = true
+		case <-look.C:
 		}
 		s.mu.Lock()
-		if !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
+		if ticked && !s.exit && s.ready && s.peerKeepalive && s.peerSilentLocked() {
 			s.resetLocked()
 			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", s.linkTimeout)
 		}
-		var quiet []*transportLink
-		if s.ready {
-			for _, name := range s.order {
-				l := s.links[name]
-				if s.pinned != "" && name != s.pinned {
-					continue // the peer lets a carrier nobody pings fall silent, and stops answering on it
-				}
-				if l.started && !l.dead && time.Since(l.lastHeard) >= s.keepaliveInterval {
-					quiet = append(quiet, l)
-				}
-			}
-		}
+		now := time.Now()
+		due := s.duePingsLocked(now)
+		line := s.routeLineLocked(now)
 		s.mu.Unlock()
-		for _, l := range quiet {
-			if err := s.sendControlVia(l, control.SubtypeLinkPing, nil); err != nil {
-				utils.Debugf("[SESSION] LinkPing via %q: %v", l.name, err)
-			} else {
-				utils.Debugf("[SESSION] LinkPing -> %q", l.name)
-			}
+		if line != "" {
+			utils.Infof("[SESSION] %s", line)
 		}
+		s.ping(due)
 	}
 }
 
@@ -957,8 +956,9 @@ func (s *Session) connectedLocked(l *transportLink) bool {
 }
 
 // heardLocked reports whether the peer was heard on a carrier within
-// linkTimeout: the carrier is known to work both ways, not just to be
-// attached to its document on this side. Caller holds s.mu.
+// linkTimeout: the carrier brings what the peer sends, and is not just
+// attached to its document on this side. Whether it takes what this side
+// sends is another matter, see answersLocked. Caller holds s.mu.
 func (s *Session) heardLocked(l *transportLink) bool {
 	return s.connectedLocked(l) && time.Since(l.lastHeard) < s.linkTimeout
 }
@@ -1226,48 +1226,20 @@ func sendBlocked(l *transportLink) bool {
 }
 
 // liveLinksLocked returns the carriers to route through, in priority order.
-// A heard carrier that cannot send for now (SendBlocker) steps aside while
-// another heard one can.
+// Carriers the peer answers our pings on come first (answersLocked); one that
+// cannot send for now (SendBlocker) steps aside while another of them can.
 //
-// Carriers the peer has been heard on come first; a carrier that is merely
-// connected on this side may be stuck on the other (a document attached
-// while the peer's side waits on a captcha), and ranking it by priority
+// When there are none, carriers the peer has been heard on stand in; a carrier
+// that is merely connected on this side may be stuck on the other (a document
+// attached while the peer's side waits on a captcha), and ranking it by priority
 // alone sends everything into it until keepalives catch up. Only when no
 // carrier has been heard lately (a peer that predates keepalive and is
 // idle, or the heard ones just went away) do connected carriers stand in,
 // so sending is still tried rather than refused.
 // Caller holds s.mu.
 func (s *Session) liveLinksLocked() []*transportLink {
-	if s.pinned != "" {
-		// The user's choice: this carrier or nothing, so a test of one carrier is not carried by another.
-		if l := s.links[s.pinned]; l != nil && s.connectedLocked(l) {
-			return []*transportLink{l}
-		}
-		return nil
-	}
-	out := make([]*transportLink, 0, len(s.links))
-	var blocked []*transportLink
-	for _, name := range s.order {
-		if l := s.links[name]; s.heardLocked(l) {
-			if sendBlocked(l) {
-				blocked = append(blocked, l)
-				continue
-			}
-			out = append(out, l)
-		}
-	}
-	if len(out) > 0 {
-		return out
-	}
-	if len(blocked) > 0 {
-		return blocked // nothing else is heard: the blocked one may yet take something
-	}
-	for _, name := range s.order {
-		if l := s.links[name]; s.connectedLocked(l) {
-			out = append(out, l)
-		}
-	}
-	return out
+	links, _ := s.chooseLocked(time.Now())
+	return links
 }
 
 func (s *Session) SendControl(subtype control.Subtype, payload []byte) error {
@@ -1511,14 +1483,19 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 	changed := sender != s.peer
 	wasReady := s.ready
 	s.peer = sender
+	now := time.Now()
+	var first []*transportLink
 	if echo {
 		s.remote = PeerParameters{
 			Capabilities:  params.Capabilities & s.params.Capabilities,
 			MaxPacketSize: minInt(params.MaxPacketSize, s.params.MaxPacketSize),
 		}
 		s.ready = true
+		if !wasReady {
+			first = s.beginLocked(now)
+		}
 	}
-	link.lastHeard = time.Now()
+	link.lastHeard = now
 	var names []string
 	// A peer that keeps sending the zero echo has not heard our hello: the
 	// answer went where it was not listening (a striped carrier whose lanes
@@ -1548,6 +1525,7 @@ func (s *Session) receiveHello(link *transportLink, env *control.Envelope) {
 			utils.Debugf("[SESSION] hello reply via %q: %v", name, err)
 		}
 	}
+	s.ping(first) // behind the hellos: the peer takes a ping only once it is ready itself
 }
 
 func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, params PeerParameters, env *control.Envelope) {
@@ -1571,6 +1549,7 @@ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, p
 			l.lastHeard = time.Time{}
 		}
 		link.lastHeard = now
+		first := s.beginLocked(now)
 		names := append([]string(nil), s.order...)
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] peer REPLACED by %s after fresh challenge echo", shortID(sender))
@@ -1580,6 +1559,7 @@ func (s *Session) offerReplacementLocked(link *transportLink, sender [32]byte, p
 		for _, name := range names {
 			_ = s.helloVia(name)
 		}
+		s.ping(first)
 		return
 	}
 
@@ -1668,9 +1648,14 @@ func (s *Session) receiveIPv4(link *transportLink, p []byte, env *control.Envelo
 			link.name, env.Data.Sequence, s.highest)
 		return
 	}
-	link.lastHeard = time.Now()
+	now := time.Now()
+	link.data = now
+	ask := s.hearLocked(link, now, false)
 	cb := s.dataCallback
 	s.mu.Unlock()
+	if ask {
+		s.ping([]*transportLink{link})
+	}
 	n := s.cntDataRecv.Add(1)
 	if n == 1 || n%100 == 0 {
 		utils.Debugf("[SESSION] recv IPv4 #%d seq=%d from %q size=%d proto=%d",
@@ -1701,26 +1686,37 @@ func (s *Session) receiveControl(link *transportLink, p []byte, env *control.Env
 		utils.Debugf("[SESSION] control from %q dropped: challenge mismatch", link.name)
 		return
 	}
-	link.lastHeard = time.Now()
+	now := time.Now()
+	var ask []*transportLink
+	if env.Control.Subtype == control.SubtypeLinkPong {
+		s.peerKeepalive = true
+		ask = s.answeredLocked(link, now)
+	}
+	if s.hearLocked(link, now, env.Control.Subtype == control.SubtypeLinkPing) {
+		ask = append(ask, link)
+	}
 	switch env.Control.Subtype {
 	case control.SubtypeLinkPing:
 		noPong := s.noPong
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] LinkPing from %q -> pong", link.name)
-		if noPong {
-			return
-		}
-		go func() { _ = s.sendControlVia(link, control.SubtypeLinkPong, nil) }()
+		go func() {
+			if !noPong {
+				_ = s.sendControlVia(link, control.SubtypeLinkPong, nil)
+			}
+			s.ping(ask)
+		}()
 		return
 	case control.SubtypeLinkPong:
-		s.peerKeepalive = true
 		s.mu.Unlock()
 		utils.Debugf("[SESSION] LinkPong from %q: peer keepalive enabled", link.name)
+		s.ping(ask)
 		return
 	}
 	sub := env.Control.Subtype
 	cb := s.controlCallback
 	s.mu.Unlock()
+	s.ping(ask)
 	n := s.cntCtrlRecv.Add(1)
 	utils.Debugf("[SESSION] control #%d from %q subtype=0x%02x payloadLen=%d",
 		n, link.name, sub, env.Control.PayloadLen)
@@ -1812,15 +1808,18 @@ func (s *Session) Stats() TransportStats {
 	return out
 }
 
-// MarkStalled forgets that the peer was heard on a carrier, so routing
-// prefers the others until something arrives on it again. It is for a
+// MarkStalled forgets that the peer was heard on a carrier and answered on
+// it, so routing prefers the others until it answers there again. It is for a
 // carrier known to be stuck, e.g. one that reported a captcha: it may stay
 // connected while nothing gets through.
 func (s *Session) MarkStalled(name string) {
 	s.mu.Lock()
-	if l, ok := s.links[name]; ok && !l.lastHeard.IsZero() {
-		l.lastHeard = time.Time{}
-		utils.Debugf("[SESSION] %q stalled: routing around it until the peer is heard on it", name)
+	if l, ok := s.links[name]; ok {
+		l.linkProof = linkProof{up: l.up}
+		if !l.lastHeard.IsZero() {
+			l.lastHeard = time.Time{}
+			utils.Debugf("[SESSION] %q stalled: routing around it until the peer answers on it", name)
+		}
 	}
 	s.mu.Unlock()
 }
@@ -1881,13 +1880,19 @@ func (s *Session) nudge(link *transportLink, send bool) {
 // moves off them within a link timeout. It reports whether name is a carrier of this Session (always true for "").
 func (s *Session) SetPinnedCarrier(name string) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if name != "" {
 		if _, ok := s.links[name]; !ok {
+			s.mu.Unlock()
 			return false
 		}
 	}
-	s.pinned = name
+	var ask []*transportLink
+	if s.pinned != name {
+		s.pinned = name
+		ask = s.duePingsLocked(time.Now()) // the carriers that were not pinged until now have to prove themselves
+	}
+	s.mu.Unlock()
+	s.ping(ask)
 	return true
 }
 
