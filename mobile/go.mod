@@ -3,6 +3,7 @@ module openflux-mobile
 go 1.26.6
 
 require (
+	github.com/gorilla/websocket v1.5.3
 	github.com/p1neappleXpress/OpenFlux v0.0.0
 	golang.org/x/net v0.59.0
 )
@@ -15,7 +16,6 @@ require (
 	github.com/google/btree v1.1.2 // indirect
 	github.com/google/pprof v0.0.0-20240727154555-813a5fbdbec8 // indirect
 	github.com/google/uuid v1.6.0 // indirect
-	github.com/gorilla/websocket v1.5.3 // indirect
 	github.com/jlaffaye/ftp v0.2.4 // indirect
 	github.com/klauspost/compress v1.20.0 // indirect
 	github.com/pierrec/lz4/v4 v4.1.27 // indirect
