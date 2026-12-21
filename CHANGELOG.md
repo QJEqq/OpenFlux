@@ -3,6 +3,19 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+**Коротко по-русски.** Носитель MAX больше не роняет всю программу, когда до него нет связи: причина видна в журнале, канал
+работает на остальных носителях, а MAX пробуется снова в фоне. Панель Supwave и приложение Avaca этот носитель не
+предлагают, их это не касается.
+
+### Fixed
+
+- **MAX: a channel with this carrier brought the whole program down when MAX could not be reached,** the node and the app
+  alike. Now it fails to start like any other carrier: the log says why, the session works over the others and tries MAX
+  again in the background. A refused token, which went unnoticed, is reported the same way. A MAX that does not pick
+  up delays the start of the others by 15 s, not 45.
+
 ## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 
 **Коротко по-русски.** Первый выпуск форка: ядро, на котором работают Android-клиент
