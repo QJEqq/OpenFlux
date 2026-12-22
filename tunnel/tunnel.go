@@ -96,9 +96,39 @@ var tcpMinRTO = func() time.Duration {
 	return 3 * time.Second
 }()
 
-// TuneTCP sets the tunnel TCP's buffers, retransmission timeout floor and loss
-// detection.
+// tcpTimeWait is how long a connection the stack closed first stays in
+// TIME-WAIT; gVisor's default is a minute. From TIME-WAIT gVisor lets a new SYN
+// for the same four addresses through only to a listening endpoint, and the
+// forwarders of the exit, StreamNet and PacketTunnel are none: the SYN is
+// dropped. The far side picks its ports itself, the client's gVisor at random,
+// so with N connections to one address closed in the last minute a new one
+// landed on such a port once in 49536/N and hung until the dial gave up 10 s
+// later: about one connection in 270 on a test of pages of 41 files. A SYN is
+// sent again a second after the first (tcp.InitialRTO), and with TIME-WAIT
+// shorter than that the repeat gets in. What TIME-WAIT guards against costs
+// little here: an old segment would have to land in a new connection's window,
+// whose initial sequence number is random, and a FIN sent again after it is
+// over gets a reset, which closes the far side all the same.
+// OPENFLUX_TCP_TIME_WAIT_MS.
+var tcpTimeWait = func() time.Duration {
+	if n, err := strconv.Atoi(os.Getenv("OPENFLUX_TCP_TIME_WAIT_MS")); err == nil && n >= 0 {
+		return time.Duration(n) * time.Millisecond
+	}
+	return 500 * time.Millisecond
+}()
+
+// setTimeWait applies tcpTimeWait to the stack s.
+func setTimeWait(s *stack.Stack) {
+	tw := tcpip.TCPTimeWaitTimeoutOption(tcpTimeWait)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &tw); err != nil {
+		utils.Debugf("[TUNNEL] set TIME-WAIT: %v", err)
+	}
+}
+
+// TuneTCP sets the tunnel TCP's buffers, retransmission timeout floor, loss
+// detection and TIME-WAIT.
 func TuneTCP(s *stack.Stack) {
+	setTimeWait(s)
 	minRTO := tcpip.TCPMinRTOOption(tcpMinRTO)
 	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &minRTO); err != nil {
 		utils.Debugf("[TUNNEL] set min RTO: %v", err)

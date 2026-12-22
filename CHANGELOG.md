@@ -14,6 +14,9 @@ All notable changes to the OpenFlux core. Format loosely follows
 записи терялись, слала в такой носитель без срока, хотя рядом был живой запасной. Теперь она уходит с него примерно за
 30-40 с, а в журнале видно, с какого носителя на какой перешли данные и почему. Каждая сторона чинит своё направление:
 телефону нужна новая сборка приложения, ноде - новое ядро.
+Новое соединение к сайту больше не виснет на 10 с, если ему достался порт соединения, только что закрытого с тем же сайтом:
+раньше так застревало около одного из 270 на странице из многих файлов. Чинит новая нода; там, где соединения телефона
+принимает само приложение (StreamNet, iPhone), нужна и новая сборка.
 
 ### Added
 
@@ -25,6 +28,13 @@ All notable changes to the OpenFlux core. Format loosely follows
 
 ### Fixed
 
+- **A new connection no longer hangs on a port that has just been closed.** When the site closes first, the stack of the
+  exit keeps the four addresses in TIME-WAIT, gVisor's default being a minute, and drops a SYN for them: it passes one on
+  only to a listening endpoint, and a forwarder is none. The client picks its ports at random, so a new connection to a
+  site that had just closed others landed on such a port now and then and failed after 10 s: about one in 270 on a test
+  stand of pages of 41 files. TIME-WAIT is now 500 ms in every stack that forwards connections (the exit, StreamNet,
+  PacketTunnel), shorter than the second after which a SYN is sent again, so such a connection opens a second late.
+  `OPENFLUX_TCP_TIME_WAIT_MS` sets it.
 - **A session stayed on a carrier that works one way.** Hearing the peer on a carrier was taken for proof that it works. When
   the service lost what one side wrote, that side sent into it for as long as that lasted, past a working carrier of a lower
   priority: 0 of 200 packets arrived on a local stand. Now a side sends over the carriers on which the peer answers its own

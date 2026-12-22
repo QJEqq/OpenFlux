@@ -85,6 +85,8 @@ func newStreamNet() *StreamNet {
 	_ = n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &rcv)
 	snd := tcpip.TCPSendBufferSizeRangeOption{Min: 4096, Default: 256 << 10, Max: 4 << 20}
 	_ = n.stack.SetTransportProtocolOption(tcp.ProtocolNumber, &snd)
+	// An app's next connection may come from the port of one just closed (tcpTimeWait).
+	setTimeWait(n.stack)
 
 	n.ep = NewTunnelLinkEndpoint()
 	n.ep.SetMTU(n.mtu)
