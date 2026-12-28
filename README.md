@@ -34,15 +34,21 @@ zstd codec, and two exit-node backends (L3 raw forward / L4 gVisor proxy).
 
 The core behind the Android client [Avaca](https://github.com/QJEqq/avaca) and the
 [Supwave](https://github.com/QJEqq/supwave) panel. It is OpenFlux 0.17.1 with
-everything it could do still in place, under the same GPL-3.0. OpenFlux 0.18.0 and
+everything it could do still in place, under the same GPL-3.0. Of OpenFlux 0.18.0 and
 the later changes in [OpenFluxTeam/OpenFlux](https://github.com/OpenFluxTeam/OpenFlux)
-are not included.
+only the fixes of Telemost and of a memory leak on disconnect are included.
 
 What it adds:
 
 - **A node agent, `ofnode`.** A server runs one Docker container; a panel creates and
   removes its channels over HTTPS, without SSH. The panel also sends the node a new
   core and shows each channel's traffic and log.
+- **A channel over a Yandex Telemost call.** The node wizard makes the meeting on the
+  operator's account, the node and the phone join it as guests, and the data rides
+  inside the video. The call comes back by itself after an outage, and requests and
+  pages go ahead of the downloads.
+- **A channel does not stay on a carrier that works one way:** the data moves to a
+  working spare, and the log says where to and why.
 - **Boards are kept clean.** Packets used to pile up on a board: 44 MB in a week, and
   joining it timed out. Leftovers are now removed, events are sent more slowly, and a
   channel waits after the service refuses it.
@@ -58,6 +64,11 @@ Before you use it:
 - **Update the client and the node together.** Cups has a new message format, and an old
   and a new build do not understand each other. The JS and PHP versions of Cups are
   still on the old one, which the site no longer accepts.
+- **Telemost needs 0.17.1-avaca.2 or later on both sides:** its video format is new. The
+  other transports work with an older build as well.
+- **A Telemost call takes traffic when nothing is loading, about 600 MB an hour.** Nearly
+  all of it is sent by the server on its own, and the core throws it away. Mind it on a
+  mobile connection with a limit.
 - **This fork's Cups and the Cups of OpenFluxTeam/OpenFlux do not understand each
   other.** Their 0.18.0 sends the data in cursor positions, and their text channel
   (`CUPS_CODE=1`, added after 0.18.0) has a format of its own. Other transports have
