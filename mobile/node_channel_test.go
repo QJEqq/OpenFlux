@@ -71,7 +71,7 @@ func TestNodeKitWorksOffline(t *testing.T) {
 	if len(r.Kit.Transports) != 2 || r.Kit.Transports[0].Type != "mailru" || r.Kit.Transports[0].Priority != 90 || r.Kit.Transports[1].Script != "mx" {
 		t.Errorf("transports = %+v", r.Kit.Transports)
 	}
-	if r.Kit.Context != "https://cloud.mail.ru/public/DEmN/ETbZW2MPY" {
+	if r.Kit.Context != "http://#" {
 		t.Errorf("context = %q", r.Kit.Context)
 	}
 	for name, bad := range map[string]string{

@@ -66,46 +66,47 @@ func TestBuildSessionConnectsOverDirect(t *testing.T) {
 	}
 }
 
-func contextOf(t *testing.T, specs []sessionSpec) string {
+// checkContext checks that the phone derives the one fixed context for specs,
+// and which one it tries first when the exit does not answer to that: older is
+// what an exit from before the context was fixed derived from the same carriers.
+func checkContext(t *testing.T, specs []sessionSpec, older string) {
 	t.Helper()
 	b, err := json.Marshal(specs)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_, ctx, _, err := parseSessionSpecs(string(b))
+	_, ctx, alts, err := parseSessionSpecs(string(b))
 	if err != nil {
 		t.Fatal(err)
 	}
-	return ctx
+	if ctx != "http://#" {
+		t.Errorf("context = %q, want the fixed placeholder (transport.KDFContexts)", ctx)
+	}
+	if older != ctx && (len(alts) == 0 || alts[0] != older) {
+		t.Errorf("alternates = %q, want %q first", alts, older)
+	}
 }
 
-func TestSessionContextPrefersHighestPriorityURL(t *testing.T) {
-	specs := []sessionSpec{
+// The documents do not decide the context, so the phone and the exit cannot
+// disagree over it. An older exit took the document of the highest priority.
+func TestSessionContextIsFixed(t *testing.T) {
+	checkContext(t, []sessionSpec{
 		{Name: "mailru", Type: "mailru", URL: "https://cloud.example/m", Priority: 10},
 		{Name: "direct", Type: "direct", Priority: 100},
 		{Name: "yandex", Type: "yandex", URL: "https://docs.example/d", Priority: 50},
-	}
-	if got := contextOf(t, specs); got != "https://docs.example/d" {
-		t.Fatalf("context = %q", got)
-	}
-	if got := contextOf(t, []sessionSpec{{Name: "direct", Type: "direct"}}); got != "http://#" {
-		t.Fatalf("context without URLs = %q", got)
-	}
+	}, "https://docs.example/d")
+	checkContext(t, []sessionSpec{{Name: "direct", Type: "direct"}}, "http://#")
 }
 
-// The exit creates the cupsonline room list only when it starts, so the
-// core leaves it out of the context; the phone must too.
+// The exit creates the cupsonline room list only when it starts, so an older
+// one left it out of its context.
 func TestSessionContextSkipsCupsonline(t *testing.T) {
 	specs := []sessionSpec{
 		{Name: "cupsonline", Type: "cupsonline", URL: "room-list", Priority: 100},
 		{Name: "yandex", Type: "yandex", URL: "https://docs.example/d", Priority: 50},
 	}
-	if got := contextOf(t, specs); got != "https://docs.example/d" {
-		t.Fatalf("context = %q", got)
-	}
-	if got := contextOf(t, specs[:1]); got != "http://#" {
-		t.Fatalf("context of a cupsonline-only session = %q", got)
-	}
+	checkContext(t, specs, "https://docs.example/d")
+	checkContext(t, specs[:1], "http://#")
 }
 
 // A link's explicit context wins, and the derived one stays an alternate.
@@ -126,9 +127,10 @@ func TestSessionContextFromLink(t *testing.T) {
 	}
 }
 
-// A classic exit's link names the context the classic client derives.
+// A classic exit's link names the context the classic client derives: the
+// fixed one, whatever the carrier.
 func TestClassicShareContext(t *testing.T) {
-	if c := exitShareClassic("mailru", "https://cloud.example/m", "0123456789abcdef", "batched"); c.Context != "https://cloud.example/m" {
+	if c := exitShareClassic("mailru", "https://cloud.example/m", "0123456789abcdef", "batched"); c.Context != "http://#" {
 		t.Fatalf("mailru context = %q", c.Context)
 	}
 	if c := exitShareClassic("cupsonline", "room-list", "0123456789abcdef", "batched"); c.Context != "http://#" {

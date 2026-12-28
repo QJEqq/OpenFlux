@@ -57,6 +57,7 @@ type MaxClient struct {
 	deviceID      string
 	loggedIn      bool
 	keepaliveStop chan struct{}
+	closed        chan struct{} // closed when nobody reads the connection any more
 	onEvent       func(MaxPacket)
 }
 

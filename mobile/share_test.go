@@ -1,17 +1,36 @@
 package mobile
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
+	"sync/atomic"
 	"testing"
+
+	"github.com/gorilla/websocket"
 
 	"github.com/p1neappleXpress/OpenFlux/share"
 )
 
+// withoutMAX keeps the MAX carriers of a test off the network, so that no test
+// signs in to the real service. It returns how often they tried.
+func withoutMAX(t *testing.T) *atomic.Int32 {
+	tried, dial := new(atomic.Int32), websocket.DefaultDialer.NetDialContext
+	websocket.DefaultDialer.NetDialContext = func(context.Context, string, string) (net.Conn, error) {
+		tried.Add(1)
+		return nil, errors.New("no network")
+	}
+	t.Cleanup(func() { websocket.DefaultDialer.NetDialContext = dial })
+	return tried
+}
+
 // Phone-as-exit to phone-as-client: the exit's link, decoded and turned
-// into session specs the way the app does, must connect to that exit.
+// into session specs the way the app does, must connect to that exit. MAX is
+// out of reach, which the exit must take like any other carrier that is.
 func TestExitShareLinkConnectsAClient(t *testing.T) {
+	tried := withoutMAX(t)
 	probe, _ := net.Listen("tcp", "127.0.0.1:0")
 	_, port, _ := net.SplitHostPort(probe.Addr().String())
 	probe.Close()
@@ -29,6 +48,9 @@ func TestExitShareLinkConnectsAClient(t *testing.T) {
 		t.Fatal(msg)
 	}
 	defer StopExit()
+	if tried.Load() == 0 {
+		t.Error("the exit did not dial MAX, or dialled past withoutMAX")
+	}
 
 	link, err := ExitShareLink("127.0.0.1", "Pixel")
 	if err != nil {
@@ -42,7 +64,7 @@ func TestExitShareLinkConnectsAClient(t *testing.T) {
 	if err := json.Unmarshal([]byte(raw), &c); err != nil {
 		t.Fatal(err)
 	}
-	if c.Name != "Pixel" || !c.Negotiate || c.Context != doc || c.Secret != testSecret || len(c.Transports) != 2 ||
+	if c.Name != "Pixel" || !c.Negotiate || c.Context != "http://#" || c.Secret != testSecret || len(c.Transports) != 2 ||
 		c.Transports[0].Dial != "127.0.0.1:"+port || c.Transports[1].URL != doc {
 		t.Fatalf("link carries %+v (MAX must be left out)", c)
 	}

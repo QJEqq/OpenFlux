@@ -3,9 +3,10 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## [Unreleased]
+## [0.17.1-avaca.2] - 2026-12-28 (QJEqq/OpenFlux)
 
-**Коротко по-русски.** Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
+**Коротко по-русски.** Новый носитель - звонок Яндекс Телемоста: данные едут внутри видео. Неделю проверен на живой ноде и
+телефоне. Cups: страницы открываются быстрее, загрузка не встаёт на десятки секунд. Формат сообщений прежний,
 старые и новые сборки понимают друг друга. Потерянные правки телефона лечит новый клиент, очередь и лимит - новая нода.
 Телемост: исправления из OpenFluxTeam/OpenFlux, полосы сами возвращаются после сбоя, встречу для канала создаёт мастер
 ноды, запросы и страницы не ждут, пока повторится чужой потерянный кусок. **У Телемоста формат кадров новый:** клиент и
@@ -17,6 +18,13 @@ All notable changes to the OpenFlux core. Format loosely follows
 Новое соединение к сайту больше не виснет на 10 с, если ему достался порт соединения, только что закрытого с тем же сайтом:
 раньше так застревало около одного из 270 на странице из многих файлов. Чинит новая нода; там, где соединения телефона
 принимает само приложение (StreamNet, iPhone), нужна и новая сборка.
+Носитель MAX больше не роняет всю программу, когда до него нет связи.
+**Звонок Телемоста тратит трафик и без дела: около 600 МБ в час** (замер на ноутбуке). На мобильном интернете с лимитом
+это заметно.
+
+Channels over a Yandex Telemost call, made by the node wizard. A channel with several carriers no longer stays on one that
+works one way, Cups is faster, a new connection no longer hangs on a port just closed. **For Telemost update the client and
+the node together:** its frames are new. The other carriers keep their format.
 
 ### Added
 
@@ -62,6 +70,10 @@ All notable changes to the OpenFlux core. Format loosely follows
   moment, it was made to replace a write that was not in the text.
 - **A packet of our own that the carrier hands back is no longer taken for the other side's.** It looked like a restart of the
   other side, and all it sent was then dropped for 16 seconds.
+- **MAX: a channel with this carrier brought the whole program down when MAX could not be reached,** the node and the app
+  alike. Now it fails to start like any other carrier: the log says why, the session works over the others and tries MAX
+  again in the background. A refused token, which went unnoticed, is reported the same way. A MAX that does not pick
+  up delays the start of the others by 15 s, not 45.
 
 ### Changed
 
@@ -77,6 +89,15 @@ All notable changes to the OpenFlux core. Format loosely follows
   page of 41 files opens in 7 s instead of 19, beside a download in 9 s instead of 31. It costs about a fifth more
   traffic. Both sides need it: an older one gets ordinary packets. The idea is that of OpenFluxTeam/OpenFlux
   (p1neappleXpress); there the size of a packet decides, here how much its connection has sent lately.
+
+### Known
+
+- **A Telemost call takes traffic when nothing is loading: about 600 MB an hour received on each side,** some 18 MB sent
+  (three lanes, measured on a laptop on 2026-12-22). Nearly all of it is what the media server sends over again by itself,
+  and the core throws it away. Mind it on a mobile connection with a limit. The idle call also took 9-19% of a laptop's core
+  on each side.
+- Used for a week on a live node and an Android phone. From a laptop a real call gave 250-350 KB/s. How Telemost treats
+  calls that last for months, and how long a meeting's link lives, is not known.
 
 ## [0.17.1-avaca.1] - 2026-12-15 (QJEqq/OpenFlux)
 

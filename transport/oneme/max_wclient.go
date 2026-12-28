@@ -2,6 +2,7 @@ package oneme
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"time"
@@ -13,12 +14,17 @@ const (
 	WS_HOST     = "wss://ws-api.oneme.ru/websocket"
 	RPC_VERSION = 11
 	USER_AGENT  = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/137.0.0.0 Safari/537.36"
+
+	// connectTimeout is how long MAX may take to pick up. A session starts its
+	// carriers one after another, so the others wait for this one.
+	connectTimeout = 15 * time.Second
 )
 
 func NewMaxClient() *MaxClient {
 	return &MaxClient{
 		deviceID:      genUUID(),
 		keepaliveStop: make(chan struct{}),
+		closed:        make(chan struct{}),
 	}
 }
 
@@ -28,8 +34,13 @@ func (c *MaxClient) Connect() error {
 	header := http.Header{}
 	header.Set("Origin", "https://web.max.ru")
 	header.Set("User-Agent", USER_AGENT)
-	conn, _, err := websocket.DefaultDialer.Dial(WS_HOST, header)
+	dialer := *websocket.DefaultDialer
+	dialer.HandshakeTimeout = connectTimeout
+	conn, resp, err := dialer.Dial(WS_HOST, header)
 	if err != nil {
+		if resp != nil {
+			return fmt.Errorf("%w (http %d)", err, resp.StatusCode)
+		}
 		return err
 	}
 	c.conn = conn
@@ -41,6 +52,7 @@ func (c *MaxClient) Connect() error {
 func (c *MaxClient) SetEventCallback(cb func(MaxPacket)) { c.onEvent = cb }
 
 func (c *MaxClient) readLoop() {
+	defer close(c.closed)
 	defer func() {
 		if r := recover(); r != nil {
 			logError("recovered in MaxClient.readLoop: %v", r)
@@ -79,6 +91,8 @@ func (c *MaxClient) invoke(opcode int, payload map[string]interface{}) (*MaxPack
 	select {
 	case resp := <-ch:
 		return &resp, nil
+	case <-c.closed:
+		return nil, errors.New("MAX closed the connection")
 	case <-time.After(30 * time.Second):
 		return nil, fmt.Errorf("timeout")
 	}

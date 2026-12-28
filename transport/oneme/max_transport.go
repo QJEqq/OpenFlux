@@ -1,6 +1,8 @@
 package oneme
 
 import (
+	"fmt"
+
 	"github.com/p1neappleXpress/OpenFlux/transport"
 	"github.com/p1neappleXpress/OpenFlux/utils"
 )
@@ -11,7 +13,7 @@ type OneMeTransport struct {
 	uid   int64
 	exit  bool
 
-	oneMeClient MaxClient
+	oneMeClient *MaxClient
 	ch          *CallHandler
 }
 
@@ -34,16 +36,23 @@ func NewOneMeTransport(isExit bool, maxToken string, maxUid int64, config transp
 
 func (t *OneMeTransport) Start() error {
 	utils.Debugf("creating max client ...")
-	t.oneMeClient = *NewMaxClient()
-	t.oneMeClient.Connect()
-	t.oneMeClient.LoginByToken(t.token)
+	t.oneMeClient = NewMaxClient()
+	if err := t.oneMeClient.Connect(); err != nil {
+		return fmt.Errorf("max: connect: %w", err)
+	}
+	if err := t.oneMeClient.LoginByToken(t.token); err != nil {
+		// A session tries again and again: a refused try must not leave its
+		// connection behind.
+		_ = t.oneMeClient.conn.Close()
+		return fmt.Errorf("max: sign in: %w", err)
+	}
 
 	if t.exit {
 		utils.Debugf("configured ch for exit node")
-		t.ch = startIncomingListener(&t.oneMeClient)
+		t.ch = startIncomingListener(t.oneMeClient)
 	} else {
 		utils.Debugf("configured ch for client mode")
-		t.ch = startOutgoingCall(&t.oneMeClient, t.uid)
+		t.ch = startOutgoingCall(t.oneMeClient, t.uid)
 	}
 
 	utils.Debugf("configured dc inbound")
@@ -52,7 +61,11 @@ func (t *OneMeTransport) Start() error {
 		t.b.CallReceive(data)
 	}
 
-	return t.b.Start()
+	if err := t.b.Start(); err != nil {
+		return err
+	}
+	t.b.SetConnected(true)
+	return nil
 }
 
 func (t *OneMeTransport) Stop() error {
@@ -60,7 +73,7 @@ func (t *OneMeTransport) Stop() error {
 }
 
 func (t *OneMeTransport) IsConnected() bool {
-	return true
+	return t.b.IsConnected()
 }
 
 func (t *OneMeTransport) Send(data []byte) error {
