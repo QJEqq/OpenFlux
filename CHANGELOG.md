@@ -3,6 +3,21 @@
 All notable changes to the OpenFlux core. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased] (QJEqq/OpenFlux)
+
+**Коротко по-русски.** Телемост больше не копит старое. При каждом переподключении к звонку прежние соединения и поток
+пустых кадров оставались работать рядом с новыми: на ноде это копилось, пока её не перезапустят, на телефоне росло с каждой
+сменой сети. Обновить стоит и ноду, и приложение; по отдельности они тоже работают.
+
+### Fixed
+
+- **Telemost: what a sign-in to the call has started ends with it.** A lane signs in again whenever its socket comes back, and
+  left the loops and the two media connections of the sign-in before running beside the new ones. Six reconnects later three
+  lanes sent 525 filler packets a second instead of 75 and took 20% of a core instead of 6 (laptop, loopback). `Stop` did not
+  end those loops either, and a socket that opened after `Stop` stayed in the call.
+- **Telemost: data races around a sign-in.** What describes the published video (stream number, payload type, track) was written
+  by one goroutine while others read it; now it is replaced in one piece.
+
 ## [0.17.1-avaca.2] - 2026-12-28 (QJEqq/OpenFlux)
 
 **Коротко по-русски.** Новый носитель - звонок Яндекс Телемоста: данные едут внутри видео. Неделю проверен на живой ноде и
