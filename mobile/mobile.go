@@ -234,8 +234,8 @@ func classicParams(transportType, documentURL, maxToken, maxUid string) map[stri
 // newRawTransport builds one carrier, like the CLI's transportFactory.
 // params: "token"/"uid" for oneme, "dial" (host:port) for direct; on the
 // exit side (exit) direct listens on "listen", or on "dial" when only that
-// is set, since a profile keeps one address per transport.
-func newRawTransport(typ, url string, params map[string]interface{}, config transport.TransportConfig, exit bool) (transport.Transport, error) {
+// is set, since a profile keeps one address per transport. Replaced in tests.
+var newRawTransport = func(typ, url string, params map[string]interface{}, config transport.TransportConfig, exit bool) (transport.Transport, error) {
 	return registry.New(typ, url, params, registry.Options{
 		Base:         config,
 		IsExit:       exit,

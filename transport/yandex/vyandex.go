@@ -2,6 +2,7 @@ package yandex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/base64"
 	"encoding/binary"
@@ -58,7 +59,17 @@ type VolgaConfig struct {
 	WSWriteBufferSize int
 	// Network the relay and listener dial through (TransportConfig.Network).
 	Network string
+
+	// RelayURL and PushURL stand in for volgaRelayURL and volgaPushURL when set:
+	// a test runs the carrier against a service of its own.
+	RelayURL string
+	PushURL  string
 }
+
+const (
+	volgaRelayURL = "https://volga.yandex.ru/session/main/"
+	volgaPushURL  = "wss://push.yandex.ru/v2/subscribe/websocket"
+)
 
 func DefaultVolgaConfig() VolgaConfig {
 	return VolgaConfig{
@@ -818,7 +829,7 @@ func (r *relayClient) sendBatchAuth(auth *volgaAuth, batch [][]byte) error {
 	copy(bodyCopy, buf.Bytes())
 	jsonBufPool.Put(buf)
 
-	urlStr := fmt.Sprintf("https://volga.yandex.ru/session/main/%s/relay", auth.RequestPath)
+	urlStr := cmp.Or(r.config.RelayURL, volgaRelayURL) + auth.RequestPath + "/relay"
 	req, err := http.NewRequestWithContext(r.ctx, "POST", urlStr, bytes.NewReader(bodyCopy))
 	if err != nil {
 		return err
@@ -1018,8 +1029,8 @@ func (w *wsListener) connect() error {
 	if auth == nil {
 		return fmt.Errorf("authorization unavailable")
 	}
-	wsURL := "wss://push.yandex.ru/v2/subscribe/websocket?" +
-		"service=volga" +
+	wsURL := cmp.Or(w.config.PushURL, volgaPushURL) +
+		"?service=volga" +
 		"&user=" + url.QueryEscape(auth.UserIDStr) +
 		"&sign=" + auth.Sign +
 		"&ts=" + auth.TS +
