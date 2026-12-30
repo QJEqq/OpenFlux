@@ -1545,7 +1545,10 @@ func (t *YandexVolgaTransport) ApplyCookies(values map[string]string) error {
 	utils.Debugf("[VOLGA] applied %d cookies, forcing reconnect", len(cookies))
 
 	t.stopLinks()
-	if t.IsRunning() {
+	// A carrier that has not signed in yet has no links to renew: whoever started
+	// it starts it again, with these cookies (Session.Retry). Links brought up here
+	// would stay on the air beside the ones of that start, and nobody would stop them.
+	if t.IsRunning() && t.auth.Load() != nil {
 		utils.SafeGo("volga.reconnect", func() {
 			auth, err := authorizeWithJar(t.docURL, t.jar())
 			if err != nil {
