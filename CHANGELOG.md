@@ -8,9 +8,33 @@ All notable changes to the OpenFlux core. Format loosely follows
 **Коротко по-русски.** Телемост больше не копит старое. При каждом переподключении к звонку прежние соединения и поток
 пустых кадров оставались работать рядом с новыми: на ноде это копилось, пока её не перезапустят, на телефоне росло с каждой
 сменой сети. Обновить стоит и ноду, и приложение; по отдельности они тоже работают.
+Приложение теперь честно видит молчащую ноду, даже если в канале один носитель: раньше старт заканчивался словом
+«подключено», хотя нода была выключена. После входа в Яндекс Волга подключается сразу, а не через полминуты. Ключ канала
+считается в 4 МБ памяти вместо 32: на iPhone система закрывала VPN. Эти три правки живут в приложении, ноду ради них
+обновлять не нужно.
+
+### Added
+
+- **`mobile.ConnectionState()`** (`OpenFluxConnectionState()` in the iOS bridge): one word for an app's screen, `connecting`,
+  `connected`, `login`, `no_answer` or `no_carrier`. A start that failed on a silent exit leaves its reason there.
+
+### Changed
+
+- **One carrier and a silent exit: the start fails.** A client with one carrier took the exit for an old one after three
+  seconds and called the channel connected. A link that says `negotiate` (every channel of the node kit and of Supwave does)
+  now rules that out: the exit gets the same twenty seconds as with several carriers, and `IsConnected` is true only once it
+  has answered. Links without the word work as before.
+- **A start does not fail while a carrier waits for the user.** The app shows the sign-in page once the start is over, so a
+  start that failed on the way never let the user sign in. It now ends after three seconds, connected or not, and the
+  channel comes up after the sign-in.
+- **A carrier starts at once after the user's sign-in**, not at its next turn up to thirty seconds later.
+- **The channel's master key is derived in 4 MB, not 32:** the same bytes, about twice the time, once per key. The packet
+  tunnel of iOS lives under 50 MB and was killed for it. From OpenFluxTeam/OpenFlux (PR #5, saharev1).
 
 ### Fixed
 
+- **Volga: one set of connections after a sign-in.** The cookies of a sign-in brought up connections of their own beside the
+  ones of the carrier's start, and those stayed until the program ended.
 - **Telemost: what a sign-in to the call has started ends with it.** A lane signs in again whenever its socket comes back, and
   left the loops and the two media connections of the sign-in before running beside the new ones. Six reconnects later three
   lanes sent 525 filler packets a second instead of 75 and took 20% of a core instead of 6 (laptop, loopback). `Stop` did not
