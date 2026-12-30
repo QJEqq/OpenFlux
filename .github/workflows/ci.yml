@@ -55,3 +55,23 @@ jobs:
           CGO_ENABLED: "0"
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
+
+  # The C library the iOS apps link (build_ios.sh). cgo and the //export list are
+  # checked by nothing else here, and few who change them have a Mac.
+  ios:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: mobile/go.mod
+          cache-dependency-path: mobile/go.sum
+      - run: bash build_ios.sh
+      - name: Every function the bridge exports is in the header
+        run: |
+          sed -n 's/^\/\/export //p' mobile/ios/*.go | tr -d '\r' | sort > "$RUNNER_TEMP/want"
+          grep -o 'OpenFlux[A-Za-z]*(' output/ios/liboflux.h | tr -d '(' | sort -u > "$RUNNER_TEMP/have"
+          test -s "$RUNNER_TEMP/want"
+          comm -23 "$RUNNER_TEMP/want" "$RUNNER_TEMP/have" | tee "$RUNNER_TEMP/missing"
+          test ! -s "$RUNNER_TEMP/missing"
