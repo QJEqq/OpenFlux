@@ -33,7 +33,8 @@ type sessionOptions struct {
 	classic bool
 	codec   string
 	// strict turns the classic fallback a single-carrier Session client
-	// gets by default off.
+	// gets by default off; a profile that says negotiate (saysNegotiate)
+	// needs no such word.
 	strict bool
 }
 
@@ -68,6 +69,17 @@ func parseSessionSpecs(specsJSON string) (specs []sessionSpec, context string, a
 	}
 	context, alternates = transport.KDFContexts(wrapped.Context, "", contextSources(specs))
 	return specs, context, alternates, nil
+}
+
+// saysNegotiate reports whether the profile carries its link's word that the exit
+// speaks the Session (share.Config.Negotiate). Such an exit is never a classic one:
+// when it does not answer the handshake it is silent, and falling back to the
+// classic layering would only show a dead node as a connection.
+func saysNegotiate(specsJSON string) bool {
+	var profile struct {
+		Negotiate bool `json:"negotiate"`
+	}
+	return json.Unmarshal([]byte(specsJSON), &profile) == nil && profile.Negotiate
 }
 
 func contextSources(specs []sessionSpec) []transport.ContextSource {
@@ -117,13 +129,16 @@ func buildSessionWith(specsJSON, secret string, exit bool, opt sessionOptions) (
 	}
 	// A single-carrier client falls back to the classic layering while the
 	// exit does not answer the handshake (an exit that predates Session or
-	// runs classic) and upgrades once it does. A classic exit also serves
-	// classic clients.
+	// runs classic) and upgrades once it does, unless its link says that the
+	// exit speaks the Session. A classic exit also serves classic clients.
 	switch {
 	case opt.classic:
 		sess.SetClassic(opt.codec)
-	case !exit && !opt.strict && len(specs) == 1:
+	case !exit && !opt.strict && len(specs) == 1 && !saysNegotiate(specsJSON):
 		sess.SetClassic(transport.CodecBatched)
+	}
+	if !exit {
+		sess.SetAsksUser(ownPromptPending)
 	}
 	sess.SetAlternateContexts(alternates)
 	appendLog(fmt.Sprintf("[ANDROID] Session: контекст шифрования sha256 %s (запасных: %d)",

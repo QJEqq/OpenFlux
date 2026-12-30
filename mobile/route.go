@@ -67,10 +67,38 @@ func CurrentTransports() string {
 	return ""
 }
 
+// ConnectionState says in one word how the channel stands, for the app's screen
+// and for what it does next:
+//
+//	""            nothing is running, or the channel has no Session
+//	"connecting"  the carriers are coming up, the exit still has time to answer
+//	"connected"   the exit has answered and is heard
+//	"login"       a carrier waits for the user, see PendingPromptURL
+//	"no_answer"   a carrier is up and the exit is silent: it is off, or the
+//	              channel is paused or was made anew: refresh the subscription
+//	"no_carrier"  no carrier could be brought up here: no network, or the
+//	              service is out of reach
+//
+// A start that failed because the exit did not answer leaves its reason
+// ("no_answer" or "no_carrier") here until the next start or Stop.
+func ConnectionState() string {
+	route.mu.Lock()
+	s := route.session
+	route.mu.Unlock()
+	if s == nil {
+		return ""
+	}
+	state := s.State()
+	if state != "" && state != transport.StateConnected && ownPromptPending() {
+		return "login"
+	}
+	return string(state)
+}
+
 // ConnectionMode says how traffic currently goes: "session" (the
 // authenticated Session), "classic" (the exit does not answer the Session
-// handshake: an older or classic node, or it has not answered yet), or ""
-// (not connected / no key).
+// handshake: an older or classic node, or it has not answered yet; never with
+// a link that says negotiate), or "" (not connected / no key).
 func ConnectionMode() string {
 	route.mu.Lock()
 	s := route.session

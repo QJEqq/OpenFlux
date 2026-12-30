@@ -359,9 +359,20 @@ func jsonString(v interface{}) *C.char {
 	return C.CString(string(b))
 }
 
+// OpenFluxConnectionState says in one word how the channel stands:
+// "connecting", "connected", "login" (OpenFluxCaptchaPending has the page),
+// "no_answer" (a carrier is up, the node is silent), "no_carrier" (nothing is
+// up on this phone) or "". A start that failed on a silent node leaves its
+// reason here until the next start or stop. Free with OpenFluxFreeString.
+//
+//export OpenFluxConnectionState
+func OpenFluxConnectionState() *C.char {
+	return C.CString(mobile.ConnectionState())
+}
+
 // OpenFluxMode says how traffic currently goes: "session", "classic" (the
-// node does not answer the Session handshake: an older or classic node),
-// or "". Free with OpenFluxFreeString.
+// node does not answer the Session handshake: an older or classic node; never
+// with a link that says negotiate), or "". Free with OpenFluxFreeString.
 //
 //export OpenFluxMode
 func OpenFluxMode() *C.char {

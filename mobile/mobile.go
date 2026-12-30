@@ -114,6 +114,7 @@ func startPacket(build func() (transport.Transport, error)) string {
 		client.arrived = make(chan struct{}, 1)
 	}
 	client.mu.Unlock()
+	clearRoute() // why the last start failed is not why this one does
 
 	utils.SetLevel(int(debugLevel.Load()))
 	utils.SetLogSink(appendLog)

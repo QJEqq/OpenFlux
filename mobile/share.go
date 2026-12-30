@@ -139,10 +139,12 @@ func exitShareSession(specsJSON, secret string) *share.Config {
 
 // ShareSessionSpecs turns an openflux:// link into the profile StartSession
 // (and StartSessionProxy / StartSessionExit) takes: {"context":...,
-// "transports":[{name,type,url,priority,params}]}, with the link's own
-// context and carrier names, so an app does not have to interpret the link
-// itself (and cannot drift from the other clients doing so). A one-carrier
-// link works there too: the Session speaks classic to a classic node.
+// "negotiate":true, "transports":[{name,type,url,priority,params}]}, with the
+// link's own context and carrier names, so an app does not have to interpret
+// the link itself (and cannot drift from the other clients doing so). Pass it
+// on as it is. A one-carrier link works there too: without negotiate the
+// Session speaks classic to a classic node, with it a silent node is reported
+// as one (see ConnectionState).
 func ShareSessionSpecs(link string) (string, error) {
 	c, err := share.Decode(link)
 	if err != nil {
@@ -173,7 +175,8 @@ func sessionSpecsOf(c share.Config) string {
 	}
 	b, _ := json.Marshal(struct {
 		Context    string        `json:"context"`
+		Negotiate  bool          `json:"negotiate,omitempty"`
 		Transports []sessionSpec `json:"transports"`
-	}{share.ContextOf(c), specs})
+	}{share.ContextOf(c), c.Negotiate, specs})
 	return string(b)
 }

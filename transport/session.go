@@ -51,6 +51,12 @@ type Session struct {
 	pinned string
 	route  routeLog // where the data goes, for the journal
 
+	// For State, see session_state.go.
+	waitFrom time.Time    // since when the exit has had time to answer; zero until the carriers were started
+	upFrom   time.Time    // since when a carrier has been up on this side; zero while none is
+	gaveUp   SessionState // why Start failed
+	asksUser func() bool  // see SetAsksUser
+
 	dataCallback    func([]byte)
 	controlCallback ControlHandler
 
@@ -142,6 +148,8 @@ type transportLink struct {
 	lastHeard time.Time
 	dead      bool
 	linkProof // whether what this side sends over it arrives
+
+	retry chan struct{} // cuts superviseLink's wait short, see Retry
 }
 
 // SetClassic lets this Session also speak the classic layering: a client
@@ -221,6 +229,7 @@ func (s *Session) newLink(name string, raw Transport, secret, context string, pr
 		encrypted: enc,
 		batched:   NewBatchedTransport(enc, batchHint),
 		priority:  priority,
+		retry:     make(chan struct{}, 1),
 	}
 	cheap := false
 	if c, ok := raw.(CheapBytesCarrier); ok {
@@ -466,10 +475,13 @@ func (s *Session) Start() error {
 		return errors.New("session: stopped")
 	}
 	go s.helloLoop()
+	s.mu.Lock()
+	s.waitLocked()
+	s.mu.Unlock()
 
 	if classic == ClassicFallback {
 		wait := min(classicWait, timeout)
-		if err := s.waitReady(wait); err == nil {
+		if err := s.waitReady(wait, 0); err == nil {
 			s.logHandshake()
 			return nil
 		}
@@ -488,12 +500,19 @@ func (s *Session) Start() error {
 	}
 
 	utils.Debugf("[SESSION] client: waiting for handshake (timeout=%v)", timeout)
-	if err := s.waitReady(timeout); err != nil {
+	if err := s.waitReady(timeout, min(classicWait, timeout/2)); err != nil {
 		if s.isStopped() {
 			return errors.New("session: stopped")
 		}
+		if errors.Is(err, errAsksUser) {
+			utils.Infof("[SESSION] no answer from the exit yet, and a carrier waits for the user: going on without it")
+			return nil
+		}
 		utils.Debugf("[SESSION] handshake FAILED after %v: %v", timeout, err)
 		s.dumpDiagnostics("handshake-failure")
+		s.mu.Lock()
+		s.gaveUp = s.whyLocked()
+		s.mu.Unlock()
 		_ = s.Stop()
 		return fmt.Errorf("session: handshake failed: %w", err)
 	}
@@ -639,6 +658,8 @@ func (s *Session) superviseLink(link *transportLink) {
 			select {
 			case <-s.done:
 				return
+			case <-link.retry:
+				delay = s.restartMin
 			case <-time.After(delay):
 			}
 			s.mu.Lock()
@@ -753,6 +774,7 @@ func (s *Session) keepaliveLoop() {
 			utils.Infof("[SESSION] exit silent on every carrier for %v: handshaking again", s.linkTimeout)
 		}
 		now := time.Now()
+		s.noteUpLocked(now)
 		due := s.duePingsLocked(now)
 		line := s.routeLineLocked(now)
 		s.mu.Unlock()
@@ -784,12 +806,18 @@ func (s *Session) resetLocked() {
 	}
 }
 
-func (s *Session) waitReady(timeout time.Duration) error {
+// waitReady waits for the exit's answer, timeout at most. From forUser on (0: never)
+// it does not wait when the user has a page to go through first, see SetAsksUser.
+func (s *Session) waitReady(timeout, forUser time.Duration) error {
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	tick := time.NewTicker(20 * time.Millisecond)
 	defer tick.Stop()
-	lastLog := time.Now()
+	s.mu.Lock()
+	asksUser := s.asksUser
+	s.mu.Unlock()
+	began := time.Now()
+	lastLog := began
 	for !s.handshakeDone() {
 		select {
 		case <-s.done:
@@ -797,6 +825,9 @@ func (s *Session) waitReady(timeout time.Duration) error {
 		case <-timer.C:
 			return errors.New("handshake timed out")
 		case <-tick.C:
+			if forUser > 0 && asksUser != nil && time.Since(began) >= forUser && asksUser() {
+				return errAsksUser
+			}
 			if time.Since(lastLog) >= 5*time.Second {
 				s.mu.Lock()
 				state := "waiting"

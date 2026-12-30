@@ -135,7 +135,13 @@ func attachSessionPrompt(m *manager.Manager, keys map[string]string, proxy *auth
 		prompt.own = script.IsOwnPage(url, html)
 		prompt.name = name
 		prompt.proxy, prompt.remoteName = "", ""
-		prompt.apply = func(jar map[string]string) error { return m.ApplyCookiesFor(name, jar) }
+		prompt.apply = func(jar map[string]string) error {
+			err := m.ApplyCookiesFor(name, jar)
+			if err == nil {
+				m.Session().Retry(name)
+			}
+			return err
+		}
 		prompt.mu.Unlock()
 	})
 	if proxy == nil {
@@ -220,6 +226,14 @@ func PendingPromptOwn() bool {
 	prompt.mu.Lock()
 	defer prompt.mu.Unlock()
 	return prompt.own
+}
+
+// ownPromptPending reports that a carrier of this device waits for the user. A
+// check of the exit's own does not count: the channel works without it.
+func ownPromptPending() bool {
+	prompt.mu.Lock()
+	defer prompt.mu.Unlock()
+	return prompt.remoteName == "" && (prompt.url != "" || prompt.html != "")
 }
 
 // PendingPromptTransport is the name of the transport that asked for the

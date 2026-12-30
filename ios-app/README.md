@@ -40,6 +40,14 @@ Session profiles (several carriers, what a node's openflux:// link describes):
 State and checks:
 - `OpenFluxStop()`, `OpenFluxIsRunning()`, `OpenFluxIsConnected()`, `OpenFluxStatsJSON()`,
   `OpenFluxMode()` (`session` / `classic`), `OpenFluxActiveTransport()`.
+- `OpenFluxConnectionState()` is the one word for the app's screen: `connecting`, `connected`,
+  `login` (show the page of `OpenFluxCaptchaPending()`), `no_answer` (a carrier is up and the node
+  is silent: refresh the subscription), `no_carrier` (nothing is up on this phone), or empty. A start
+  that failed on a silent node leaves its reason here until the next start or stop.
+- A node made by a link with `negotiate` never counts as connected before it has answered, with one
+  carrier as with several: the start fails after 20 seconds. If a carrier waits for the user's sign-in,
+  the start succeeds after about three, so that the app can show the page. The word travels in the
+  `session` JSON: hand it on unchanged, and decode a link kept from an older core again.
 - `OpenFluxCaptchaPending()` (this phone's carrier), `OpenFluxRemoteCaptchaPending()` and
   `OpenFluxRemoteCaptchaProxy()` (the exit's), `OpenFluxCaptchaReason()`,
   `OpenFluxApplyCaptchaCookies(header)` / `OpenFluxOfferCaptchaCookies(header)`,

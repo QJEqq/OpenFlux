@@ -61,6 +61,7 @@ func startSocks(socksAddr, username, password string, build func() (transport.Tr
 	if start.isCancelled() {
 		return errStartCancelled.Error() // nothing has been set up yet, nothing to clear
 	}
+	clearRoute() // why the last start failed is not why this one does
 
 	utils.SetLevel(int(debugLevel.Load()))
 	utils.SetLogSink(appendLog)

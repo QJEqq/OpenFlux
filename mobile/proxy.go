@@ -64,6 +64,7 @@ func startProxyWith(build func() (transport.Transport, error), listenAddr, usern
 		return ""
 	}
 	proxy.mu.Unlock()
+	clearRoute() // why the last start failed is not why this one does
 
 	utils.SetLevel(int(debugLevel.Load()))
 	utils.SetLogSink(appendLog)
